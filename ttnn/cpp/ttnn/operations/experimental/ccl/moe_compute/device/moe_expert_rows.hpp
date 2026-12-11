@@ -53,13 +53,15 @@ struct MoEExpertRowsParams {
     ttnn::experimental::prim::detail::MoEActivationFunction activation_type =
         ttnn::experimental::prim::detail::MoEActivationFunction::SILU;
     std::optional<float> activation_limit;
+    std::optional<float> situ_beta;
+    std::optional<float> situ_linear_beta;
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::LoFi;
     bool fp32_dest_acc_en = false;
 
     auto attributes() const {
         using ttsl::reflection::Attribute;
         std::vector<std::tuple<std::string, Attribute>> attrs;
-        attrs.reserve(18);
+        attrs.reserve(20);
         attrs.emplace_back("hidden_size", shape.hidden_size);
         attrs.emplace_back("intermediate_size", shape.intermediate_size);
         attrs.emplace_back("local_experts", shape.local_experts);
@@ -76,6 +78,8 @@ struct MoEExpertRowsParams {
         attrs.emplace_back("row_tiles", row_tiles);
         attrs.emplace_back("activation_type", static_cast<uint32_t>(activation_type));
         attrs.emplace_back("activation_limit", activation_limit);
+        attrs.emplace_back("situ_beta", situ_beta);
+        attrs.emplace_back("situ_linear_beta", situ_linear_beta);
         attrs.emplace_back("math_fidelity", static_cast<uint32_t>(math_fidelity));
         attrs.emplace_back("fp32_dest_acc_en", fp32_dest_acc_en);
         return attrs;

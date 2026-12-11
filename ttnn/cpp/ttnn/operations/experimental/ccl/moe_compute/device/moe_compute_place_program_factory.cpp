@@ -326,6 +326,8 @@ ttsl::hash::hash_t MoEComputePlaceDeviceOperation::compute_program_hash(
     keyed.layer_id = 0;
     keyed.activation_type = detail::MoEActivationFunction::SILU;
     keyed.activation_limit = std::nullopt;
+    keyed.situ_beta = std::nullopt;
+    keyed.situ_linear_beta = std::nullopt;
     keyed.math_fidelity = tt::tt_metal::MathFidelity::LoFi;
     keyed.fp32_dest_acc_en = false;
     return ttsl::hash::hash_objects_with_default_seed(keyed, tensor_args);

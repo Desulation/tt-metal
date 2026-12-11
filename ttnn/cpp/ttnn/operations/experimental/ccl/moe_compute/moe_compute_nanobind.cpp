@@ -27,7 +27,8 @@ void bind_moe_compute(nb::module_& mod) {
         .value("SILU", ttnn::experimental::prim::detail::MoEActivationFunction::SILU)
         .value("SWIGLU", ttnn::experimental::prim::detail::MoEActivationFunction::SWIGLU)
         .value("GELU", ttnn::experimental::prim::detail::MoEActivationFunction::GELU)
-        .value("CLAMPED_SILU", ttnn::experimental::prim::detail::MoEActivationFunction::CLAMPED_SILU);
+        .value("CLAMPED_SILU", ttnn::experimental::prim::detail::MoEActivationFunction::CLAMPED_SILU)
+        .value("SITU", ttnn::experimental::prim::detail::MoEActivationFunction::SITU);
     ttnn::bind_function<"moe_compute", "ttnn.experimental.">(
         mod,
         R"doc(
@@ -114,11 +115,15 @@ void bind_moe_compute(nb::module_& mod) {
 
         - ``activation_type`` (optional, default ``None`` ≡ ``SILU``): The expert FFN
           activation function — one of ``ttnn.experimental.MoEActivationFunction``
-          ``{SILU, SWIGLU, GELU, CLAMPED_SILU}`` — applied between the W0/W1 and W2 projections.
+          ``{SILU, SWIGLU, GELU, CLAMPED_SILU, SITU}`` — applied between the W0/W1 and W2 projections.
 
         - ``activation_limit`` (optional): required for ``CLAMPED_SILU`` and rejected for
           every other activation; a finite positive ``L`` giving
           ``silu(min(gate, L)) * clamp(up, -L, L)`` (no additive up bias). Part of the program cache key.
+
+        - ``situ_beta`` and ``situ_linear_beta`` (optional): required for ``SITU`` (Blackhole only) and
+          rejected for every other activation; finite positive ``b`` and ``c`` giving
+          ``b tanh(gate / b) * sigmoid(gate) * c tanh(up / c)``. Part of the program cache key.
 
         - ``math_fidelity`` (default ``LoFi``) and ``fp32_dest_acc_en`` (default ``False``): compute
           settings of the expert matmuls and the activation. ``math_approx_mode`` stays enabled and
@@ -275,7 +280,9 @@ void bind_moe_compute(nb::module_& mod) {
         nb::arg("num_shared_experts_per_device") = nb::none(),
         nb::arg("activation_limit") = nb::none(),
         nb::arg("math_fidelity") = tt::tt_metal::MathFidelity::LoFi,
-        nb::arg("fp32_dest_acc_en") = false);
+        nb::arg("fp32_dest_acc_en") = false,
+        nb::arg("situ_beta") = nb::none(),
+        nb::arg("situ_linear_beta") = nb::none());
 }
 
 void bind_get_moe_combine_cores(nb::module_& mod) {
