@@ -166,7 +166,7 @@ void MoEExpertRowsDeviceOperation::validate_on_program_cache_hit(
 
 void MoEExpertRowsDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    validate_activation_limit(args.activation_type, args.activation_limit);
+    validate_activation_params(args.activation_type, args.activation_limit, args.situ_beta, args.situ_linear_beta);
     const auto& shape = args.shape;
     const auto refusal = shape_refusal(shape);
     TT_FATAL(!refusal.has_value(), "moe_compute expert rows: {}", refusal.value_or(""));
@@ -639,6 +639,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"activated_tiles", plan.activated_tiles},
         {"activation_function", static_cast<uint32_t>(args.activation_type)},
         {"activation_limit_bits", std::bit_cast<uint32_t>(args.activation_limit.value_or(0.0f))},
+        {"situ_beta_bits", std::bit_cast<uint32_t>(args.situ_beta.value_or(0.0f))},
+        {"situ_linear_beta_bits", std::bit_cast<uint32_t>(args.situ_linear_beta.value_or(0.0f))},
         {"row_tiles", plan.row_tiles},
         {"chunk_tiles", plan.chunk_tiles},
         {"chunk_blocks", plan.chunk_blocks},

@@ -560,6 +560,8 @@ std::optional<MoEExpertRowsParams> choose_path(
         .row_tiles = plan.row_tiles,
         .activation_type = args.activation_type,
         .activation_limit = args.activation_limit,
+        .situ_beta = args.situ_beta,
+        .situ_linear_beta = args.situ_linear_beta,
         .math_fidelity = args.math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .w2_gguf_dtype = args.w2_gguf_dtype,

@@ -36,7 +36,11 @@ MoEComputeDeviceOperation::program_factory_t MoEComputeDeviceOperation::select_p
     return MoEComputeMeshWorkloadFactory{};
 }
 
-void validate_activation_limit(detail::MoEActivationFunction activation_type, std::optional<float> activation_limit) {
+void validate_activation_params(
+    detail::MoEActivationFunction activation_type,
+    std::optional<float> activation_limit,
+    std::optional<float> situ_beta,
+    std::optional<float> situ_linear_beta) {
     TT_FATAL(
         (activation_type == detail::MoEActivationFunction::CLAMPED_SILU) == activation_limit.has_value(),
         "activation_limit is required for CLAMPED_SILU and must be omitted for other activations");
@@ -44,6 +48,16 @@ void validate_activation_limit(detail::MoEActivationFunction activation_type, st
         !activation_limit.has_value() || (std::isfinite(*activation_limit) && *activation_limit > 0.0f),
         "activation_limit must be finite and positive, got {}",
         activation_limit.value_or(0.0f));
+    const bool situ = activation_type == detail::MoEActivationFunction::SITU;
+    TT_FATAL(
+        situ == situ_beta.has_value() && situ == situ_linear_beta.has_value(),
+        "situ_beta and situ_linear_beta are required for SITU and must be omitted for other activations");
+    for (const auto& beta : {situ_beta, situ_linear_beta}) {
+        TT_FATAL(
+            !beta.has_value() || (std::isfinite(*beta) && *beta > 0.0f),
+            "situ_beta and situ_linear_beta must be finite and positive, got {}",
+            beta.value_or(0.0f));
+    }
 }
 
 void MoEComputeDeviceOperation::validate_on_program_cache_hit(
@@ -53,7 +67,11 @@ void MoEComputeDeviceOperation::validate_on_program_cache_hit(
 
 void MoEComputeDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    validate_activation_limit(args.activation_type, args.activation_limit);
+    validate_activation_params(args.activation_type, args.activation_limit, args.situ_beta, args.situ_linear_beta);
+    TT_FATAL(
+        args.activation_type != detail::MoEActivationFunction::SITU ||
+            tensor_args.tilize_input_tensor.device()->arch() == tt::ARCH::BLACKHOLE,
+        "the SITU activation is Blackhole only");
 
     // Tilize
     TT_FATAL(
@@ -567,7 +585,9 @@ std::vector<ttnn::Tensor> moe_compute(
     const tt::tt_metal::MathFidelity math_fidelity,
     const bool fp32_dest_acc_en,
     const std::optional<tt::tt_metal::DataType>& w2_gguf_dtype,
-    const std::optional<tt::tt_metal::DataType>& w0_w1_gguf_dtype) {
+    const std::optional<tt::tt_metal::DataType>& w0_w1_gguf_dtype,
+    const std::optional<float>& situ_beta,
+    const std::optional<float>& situ_linear_beta) {
     using OperationType = ttnn::experimental::prim::MoEComputeDeviceOperation;
 
     const auto& input_shape = tilize_input_tensor.tensor_spec().logical_shape();
@@ -765,6 +785,8 @@ std::vector<ttnn::Tensor> moe_compute(
         .combine_params = combine_params,
         .activation_type = activation_type.value_or(experimental::prim::detail::MoEActivationFunction::SILU),
         .activation_limit = activation_limit,
+        .situ_beta = situ_beta,
+        .situ_linear_beta = situ_linear_beta,
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .w2_gguf_dtype = w2_gguf_dtype,
