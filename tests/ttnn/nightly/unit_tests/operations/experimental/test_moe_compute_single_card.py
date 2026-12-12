@@ -187,6 +187,8 @@ def _run_moe_compute_single_card_test(
     local_output_memory_config=None,
     check_writes_owned_rows_only=False,
     activation_limit=None,
+    situ_beta=None,
+    situ_linear_beta=None,
     weight_initializer=None,
     math_fidelity=ttnn.MathFidelity.LoFi,
     fp32_dest_acc_en=False,
@@ -437,6 +439,8 @@ def _run_moe_compute_single_card_test(
         torch_b2=torch_b2,
         activation_type=activation_type,
         activation_limit=activation_limit,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
     )
 
     w0_w1_mem_config, w2_mem_config, _, _ = get_weight_mem_configs(
@@ -531,6 +535,8 @@ def _run_moe_compute_single_card_test(
             activation_type=activation_type,
             compute_only=compute_only,
             activation_limit=activation_limit,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
             math_fidelity=math_fidelity,
             fp32_dest_acc_en=fp32_dest_acc_en,
             **ccl_kwargs,
@@ -962,6 +968,9 @@ def _run_moe_compute_single_card_test(
                 torch_b1=torch_b1,
                 torch_b2=torch_b2,
                 activation_type=activation_type,
+                activation_limit=activation_limit,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
             )
             combine_goldens_b = compute_combine_golden(
                 num_layers,
@@ -1761,6 +1770,99 @@ def test_moe_compute_fp32_dest_activations(mesh_device, mesh_shape, tokens, acti
         math_fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest_acc_en=True,
     )
+
+
+# The betas calculate_situ_glu is fitted for (Kimi K3, Inkling 2); the op refuses any other pair.
+_SITU_BETAS = dict(situ_beta=4.0, situ_linear_beta=25.0)
+
+
+def _skip_unless_blackhole(mesh_device):
+    if mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("SITU is Blackhole only")
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384, "trace_region_size": 500000}], indirect=True)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+@pytest.mark.parametrize("tokens", [1, 4])
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["bf16_dest", "fp32_dest"])
+@pytest.mark.parametrize("kernel", ["ring", "expert_rows"])
+def test_moe_compute_single_card_situ(mesh_device, mesh_shape, tokens, fp32_dest_acc_en, kernel, monkeypatch):
+    """SITU on both kernels and both DEST formats with exact weights: the gate (x32, up to +-16) runs past beta 4's knee
+    and the up (x64, up to +-32) past linear beta 25's. N 384 is 12 tiles, 3/2 column groups per core on an 8-core
+    ring, so the ring's half block-column (one gate/up pair) runs as well as the full one."""
+    _skip_unless_blackhole(mesh_device)
+    monkeypatch.setenv(_KERNEL_ENV, kernel)
+    hidden_size = 768
+    ring_n = effective_matmul_ring_size(mesh_device)
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=2,
+        tokens_per_device=tokens,
+        selected_experts_k=2,
+        N=max(384, 32 * ring_n),
+        hidden_size=hidden_size,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(hidden_size),
+        dtype=ttnn.bfloat16,
+        activation_type=MoEActivationFunction.SITU,
+        **_SITU_BETAS,
+        compute_only=False,
+        weight_initializer=_clamp_boundary_weights,
+        math_fidelity=ttnn.MathFidelity.HiFi4 if fp32_dest_acc_en else ttnn.MathFidelity.LoFi,
+        fp32_dest_acc_en=fp32_dest_acc_en,
+    )
+
+
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+@pytest.mark.parametrize(
+    "situ_beta, situ_linear_beta, error",
+    [
+        (None, 25.0, "situ_beta and situ_linear_beta are required for SITU"),
+        (4.0, None, "situ_beta and situ_linear_beta are required for SITU"),
+        (2.0, 25.0, "situ_beta must be 4 and situ_linear_beta 25"),
+        (4.0, 10.0, "situ_beta must be 4 and situ_linear_beta 25"),
+        (25.0, 4.0, "situ_beta must be 4 and situ_linear_beta 25"),
+        (float("nan"), 25.0, "situ_beta must be 4 and situ_linear_beta 25"),
+    ],
+    ids=["missing-beta", "missing-linear-beta", "beta-2", "linear-beta-10", "swapped", "nan"],
+)
+def test_moe_compute_situ_rejects_invalid_betas(
+    mesh_device, mesh_shape, expect_error, situ_beta, situ_linear_beta, error
+):
+    _skip_unless_blackhole(mesh_device)
+    before = mesh_device.num_program_cache_entries()
+    with expect_error(RuntimeError, error):
+        _call_moe_compute_for_rejection(
+            mesh_device,
+            activation_type=MoEActivationFunction.SITU,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+        )
+    after = mesh_device.num_program_cache_entries()
+    assert after == before, f"a rejected call changed the program cache: {before} -> {after} entries"
+
+
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+@pytest.mark.parametrize(
+    "activation_type",
+    [
+        None,
+        MoEActivationFunction.SILU,
+        MoEActivationFunction.SWIGLU,
+        MoEActivationFunction.GELU,
+        MoEActivationFunction.CLAMPED_SILU,
+    ],
+)
+def test_moe_compute_other_activations_reject_situ_betas(mesh_device, mesh_shape, expect_error, activation_type):
+    limit = 10.0 if activation_type == MoEActivationFunction.CLAMPED_SILU else None
+    before = mesh_device.num_program_cache_entries()
+    with expect_error(RuntimeError, "must be omitted for other activations"):
+        _call_moe_compute_for_rejection(
+            mesh_device, activation_type=activation_type, activation_limit=limit, **_SITU_BETAS
+        )
+    after = mesh_device.num_program_cache_entries()
+    assert after == before, f"a rejected call changed the program cache: {before} -> {after} entries"
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384, "trace_region_size": 500000}], indirect=True)

@@ -4,6 +4,7 @@
 
 // Expert activation on the packer's SFPU over DEST: dst 0 = act(W0 x) * (W1 x) for the first (W0, W1) pair, dst 2
 // for the second (dst 1 and 3 hold W1 x). Shared by the ring kernel (compute.cpp) and the expert rows kernel.
+// SITU (Blackhole only) is the fused binary SFPU op of ckernel_sfpu_situ_glu.h, its betas from named compile-time args.
 #pragma once
 
 #include "../hostdevcommon/config.hpp"
@@ -20,6 +21,9 @@
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #include "llk_math_eltwise_binary_sfpu_macros.h"
 #include "ckernel_sfpu_gelu.h"
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
+#include "ckernel_sfpu_situ_glu.h"
+#endif
 #endif
 
 namespace moe_activation {
@@ -42,6 +46,13 @@ template <>
 inline void pack_init_activation<ttnn::experimental::prim::detail::MoEActivationFunction::SILU>() {
     PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (true /*APPROXIMATE*/)));
 };
+
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
+template <>
+inline void pack_init_activation<ttnn::experimental::prim::detail::MoEActivationFunction::SITU>() {
+    PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
+};
+#endif
 
 // kPairs = 1: only the first pair holds data -- the half block-column of a ring core with an odd gate/up column count.
 template <ttnn::experimental::prim::detail::MoEActivationFunction activation, uint32_t kPairs>
@@ -119,6 +130,40 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::C
         }
     }
 };
+
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
+// beta_gate * tanh(gate / beta_gate) * sigmoid(gate) * beta_up * tanh(up / beta_up)
+struct MoeSituConfig {
+    static constexpr float beta_gate = __builtin_bit_cast(float, get_named_compile_time_arg_val("situ_beta_bits"));
+    static constexpr float beta_up = __builtin_bit_cast(float, get_named_compile_time_arg_val("situ_linear_beta_bits"));
+};
+
+template <uint32_t kPairs>
+struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::SITU, kPairs> {
+    static inline void compute() {
+        PACK((SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_situ_glu,
+            (DST_ACCUM_MODE, 8 /*ITERATIONS*/, MoeSituConfig),
+            0 /*DST_IN0*/,
+            1 /*DST_IN1*/,
+            0 /*DST_OUT*/,
+            ::ckernel::VectorMode::RC)));
+        if constexpr (kPairs == 2) {
+            PACK((SFPU_BINARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_situ_glu,
+                (DST_ACCUM_MODE, 8 /*ITERATIONS*/, MoeSituConfig),
+                2 /*DST_IN0*/,
+                3 /*DST_IN1*/,
+                2 /*DST_OUT*/,
+                ::ckernel::VectorMode::RC)));
+        }
+    }
+};
+#endif
 
 template <uint32_t kPairs>
 struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::GELU, kPairs> {

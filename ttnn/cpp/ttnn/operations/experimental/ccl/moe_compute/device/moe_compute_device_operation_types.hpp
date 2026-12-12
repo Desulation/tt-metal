@@ -66,6 +66,10 @@ struct MoEComputeParams {
     // CLAMPED_SILU only: silu(min(gate, limit)) * clamp(up, -limit, limit).
     std::optional<float> activation_limit;
 
+    // SITU only: softcap(gate, situ_beta) * sigmoid(gate) * softcap(up, situ_linear_beta), softcap(x, b) = b tanh(x / b).
+    std::optional<float> situ_beta;
+    std::optional<float> situ_linear_beta;
+
     // Expert matmuls and activation. math_approx_mode and dst_full_sync_en stay fixed by the kernel.
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::LoFi;
     bool fp32_dest_acc_en = false;
@@ -79,7 +83,7 @@ struct MoEComputeParams {
     auto attributes() const {
         using ttsl::reflection::Attribute;
         std::vector<std::tuple<std::string, Attribute>> attrs;
-        attrs.reserve(14);
+        attrs.reserve(16);
         attrs.emplace_back("layer_id", layer_id);
         attrs.emplace_back("output_height_shard_dim", output_height_shard_dim);
         attrs.emplace_back("intermediate_size", intermediate_size);
@@ -92,14 +96,20 @@ struct MoEComputeParams {
         attrs.emplace_back("combine_params", combine_params);
         attrs.emplace_back("activation_type", static_cast<uint32_t>(activation_type));
         attrs.emplace_back("activation_limit", activation_limit);
+        attrs.emplace_back("situ_beta", situ_beta);
+        attrs.emplace_back("situ_linear_beta", situ_linear_beta);
         attrs.emplace_back("math_fidelity", static_cast<uint32_t>(math_fidelity));
         attrs.emplace_back("fp32_dest_acc_en", fp32_dest_acc_en);
         return attrs;
     }
 };
 
-// CLAMPED_SILU needs a finite, positive limit; the other activations take none.
-void validate_activation_limit(detail::MoEActivationFunction activation_type, std::optional<float> activation_limit);
+// CLAMPED_SILU needs a finite, positive limit and SITU its two betas, 4 and 25; the other activations take none.
+void validate_activation_params(
+    detail::MoEActivationFunction activation_type,
+    std::optional<float> activation_limit,
+    std::optional<float> situ_beta,
+    std::optional<float> situ_linear_beta);
 
 struct MoEComputeInputs {
     const ttnn::Tensor& tilize_input_tensor;
