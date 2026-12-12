@@ -122,8 +122,9 @@ void bind_moe_compute(nb::module_& mod) {
           ``silu(min(gate, L)) * clamp(up, -L, L)`` (no additive up bias). Part of the program cache key.
 
         - ``situ_beta`` and ``situ_linear_beta`` (optional): required for ``SITU`` (Blackhole only) and
-          rejected for every other activation; finite positive ``b`` and ``c`` giving
-          ``b tanh(gate / b) * sigmoid(gate) * c tanh(up / c)``. Part of the program cache key.
+          rejected for every other activation; ``b`` = 4 and ``c`` = 25 (Kimi K3, Inkling 2: the SFPU kernel is
+          fitted for these and rejects others) giving ``b tanh(gate / b) * sigmoid(gate) * c tanh(up / c)``.
+          Part of the program cache key.
 
         - ``math_fidelity`` (default ``LoFi``) and ``fp32_dest_acc_en`` (default ``False``): compute
           settings of the expert matmuls and the activation. ``math_approx_mode`` stays enabled and

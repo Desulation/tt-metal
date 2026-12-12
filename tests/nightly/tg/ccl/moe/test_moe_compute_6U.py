@@ -497,7 +497,7 @@ def _get_base_pcc_threshold(activation_type, has_bias):
     act_threshold = None
     if activation_type == MoEActivationFunction.SWIGLU:
         act_threshold = SWIGLU_PCC_THRESHOLD
-    elif activation_type in (MoEActivationFunction.SILU, MoEActivationFunction.CLAMPED_SILU):
+    elif activation_type in (MoEActivationFunction.SILU, MoEActivationFunction.CLAMPED_SILU, MoEActivationFunction.SITU):
         act_threshold = SILU_PCC_THRESHOLD
     elif activation_type == MoEActivationFunction.GELU:
         act_threshold = GELU_PCC_THRESHOLD

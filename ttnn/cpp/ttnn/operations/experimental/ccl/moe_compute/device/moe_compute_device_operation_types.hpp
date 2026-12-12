@@ -113,7 +113,7 @@ struct MoEComputeParams {
     }
 };
 
-// CLAMPED_SILU needs a finite, positive limit and SITU two finite, positive betas; the other activations take none.
+// CLAMPED_SILU needs a finite, positive limit and SITU its two betas, 4 and 25; the other activations take none.
 void validate_activation_params(
     detail::MoEActivationFunction activation_type,
     std::optional<float> activation_limit,

@@ -777,6 +777,12 @@ def _swiglu_reference(gate, up, alpha=1.702, clamp_limit=7.0):
     return (up_c + 1.0) * gate_c * torch.sigmoid(alpha * gate_c)
 
 
+# SITU-GLU (Kimi K3, Inkling 2): beta * tanh(gate / beta) * sigmoid(gate) * linear_beta * tanh(up / linear_beta)
+def _situ_glu_reference(gate, up, beta, linear_beta):
+    situ_gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+    return situ_gate * (linear_beta * torch.tanh(up / linear_beta))
+
+
 def compute_matmul_golden(
     torch_input_ref,
     torch_w0,
@@ -792,9 +798,14 @@ def compute_matmul_golden(
     torch_b2=None,
     activation_type=MoEActivationFunction.SILU,
     activation_limit=None,
+    situ_beta=None,
+    situ_linear_beta=None,
 ):
     if (activation_type == MoEActivationFunction.CLAMPED_SILU) != (activation_limit is not None):
         raise ValueError("activation_limit is required for CLAMPED_SILU and must be omitted for other activations")
+    situ = activation_type == MoEActivationFunction.SITU
+    if situ != (situ_beta is not None) or situ != (situ_linear_beta is not None):
+        raise ValueError("situ_beta and situ_linear_beta are required for SITU and must be omitted for other activations")
     tokens = tokens_per_device * devices
 
     # (L, D, E/D, T, H) -> (L, E, T, H)
@@ -851,6 +862,10 @@ def compute_matmul_golden(
     elif activation_type == MoEActivationFunction.GELU:
         torch_gelu_output_ref = torch.nn.functional.gelu(torch_w0_output_ref, approximate="tanh")
         torch_intermediate_ref = torch_gelu_output_ref * torch_w1_output_ref  # (L, E, T, N)
+    elif activation_type == MoEActivationFunction.SITU:
+        torch_intermediate_ref = _situ_glu_reference(
+            torch_w0_output_ref, torch_w1_output_ref, situ_beta, situ_linear_beta
+        )  # (L, E, T, N)
     else:
         raise ValueError(f"Unsupported activation type: {activation_type}")
 

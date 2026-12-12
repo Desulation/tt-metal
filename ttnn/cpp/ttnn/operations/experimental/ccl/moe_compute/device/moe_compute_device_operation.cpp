@@ -52,12 +52,13 @@ void validate_activation_params(
     TT_FATAL(
         situ == situ_beta.has_value() && situ == situ_linear_beta.has_value(),
         "situ_beta and situ_linear_beta are required for SITU and must be omitted for other activations");
-    for (const auto& beta : {situ_beta, situ_linear_beta}) {
-        TT_FATAL(
-            !beta.has_value() || (std::isfinite(*beta) && *beta > 0.0f),
-            "situ_beta and situ_linear_beta must be finite and positive, got {}",
-            beta.value_or(0.0f));
-    }
+    // Compared exactly: calculate_situ_glu is fitted for these betas (Kimi K3, Inkling 2), so others stop here and not
+    // in the kernel's compile.
+    TT_FATAL(
+        !situ || (*situ_beta == 4.0f && *situ_linear_beta == 25.0f),
+        "situ_beta must be 4 and situ_linear_beta 25, got {} and {}",
+        situ_beta.value_or(0.0f),
+        situ_linear_beta.value_or(0.0f));
 }
 
 void MoEComputeDeviceOperation::validate_on_program_cache_hit(
