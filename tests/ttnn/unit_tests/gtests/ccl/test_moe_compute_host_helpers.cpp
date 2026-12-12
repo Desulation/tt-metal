@@ -2,11 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cmath>
 #include <cstdint>
 #include <exception>
+#include <optional>
 
 #include "gtest/gtest.h"
 #include "ttnn/operations/experimental/ccl/moe/selective_reduce_combine/device/selective_reduce_combine_program_factory.hpp"
+#include "ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_device_operation_types.hpp"
 
 namespace {
 
@@ -108,6 +111,33 @@ TEST(MoEComputeHostHelpers, FusedSourceBufferLayoutRejectsBadInputs) {
     EXPECT_THROW(compute_fused_source_buffer_layout(64, 512, 512, 0, 1024, 2), std::exception);
     EXPECT_THROW(compute_fused_source_buffer_layout(64, 512, 512, 64 * 1024, 0, 2), std::exception);
     EXPECT_THROW(compute_fused_source_buffer_layout(64, 512, 512, 64 * 1024, 1024, 0), std::exception);
+}
+
+using ttnn::experimental::prim::validate_activation_params;
+using ttnn::experimental::prim::detail::MoEActivationFunction;
+
+TEST(MoEComputeHostHelpers, SituTakesTheFittedBetas) {
+    EXPECT_NO_THROW(validate_activation_params(MoEActivationFunction::SITU, std::nullopt, 4.0f, 25.0f));
+}
+
+TEST(MoEComputeHostHelpers, SituRejectsOtherBetas) {
+    // calculate_situ_glu is fitted for beta 4 and linear beta 25 (Kimi K3 / Inkling 2): anything else, even one ulp off,
+    // stops on the host instead of in the kernel's JIT compile.
+    EXPECT_THROW(validate_activation_params(MoEActivationFunction::SITU, std::nullopt, 2.0f, 25.0f), std::exception);
+    EXPECT_THROW(validate_activation_params(MoEActivationFunction::SITU, std::nullopt, 4.0f, 10.0f), std::exception);
+    EXPECT_THROW(validate_activation_params(MoEActivationFunction::SITU, std::nullopt, 25.0f, 4.0f), std::exception);
+    EXPECT_THROW(
+        validate_activation_params(MoEActivationFunction::SITU, std::nullopt, std::nextafter(4.0f, 5.0f), 25.0f),
+        std::exception);
+}
+
+TEST(MoEComputeHostHelpers, SituNeedsBothBetasAndOtherActivationsNone) {
+    EXPECT_THROW(
+        validate_activation_params(MoEActivationFunction::SITU, std::nullopt, std::nullopt, 25.0f), std::exception);
+    EXPECT_THROW(
+        validate_activation_params(MoEActivationFunction::SITU, std::nullopt, 4.0f, std::nullopt), std::exception);
+    EXPECT_THROW(validate_activation_params(MoEActivationFunction::SILU, std::nullopt, 4.0f, 25.0f), std::exception);
+    EXPECT_NO_THROW(validate_activation_params(MoEActivationFunction::SILU, std::nullopt, std::nullopt, std::nullopt));
 }
 
 }  // namespace
