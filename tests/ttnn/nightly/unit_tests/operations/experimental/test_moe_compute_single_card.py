@@ -2197,6 +2197,39 @@ def test_moe_compute_single_card_situ(mesh_device, mesh_shape, tokens, fp32_dest
     )
 
 
+@pytest.mark.parametrize(
+    "device_params",
+    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.ROW, "trace_region_size": 500000}],
+    indirect=True,
+)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+@pytest.mark.parametrize("tokens_per_device, N", [(1, 512), (64, 768)], ids=["t1_n512", "t64_n768"])
+@pytest.mark.parametrize("w0_w1_gguf_dtype", [None, ttnn.gguf_q5_0], ids=["w01BF4", "w01Q5_0"])
+def test_moe_compute_single_card_situ_gguf(mesh_device, mesh_shape, tokens_per_device, N, w0_w1_gguf_dtype):
+    """SITU over GGUF records (Inkling 2's experts are Q5_0): W2 as Q5_0 with BFLOAT4_B or Q5_0 W0/W1. The GGUF W0/W1
+    path decodes on the pack thread and sets the activation up again after it, so this covers SITU's constants there."""
+    _skip_unless_blackhole(mesh_device)
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=16,
+        tokens_per_device=tokens_per_device,
+        selected_experts_k=8,
+        N=N,
+        hidden_size=2048,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(2048),
+        dtype=ttnn.bfloat16,
+        activation_type=MoEActivationFunction.SITU,
+        **_SITU_BETAS,
+        compute_only=False,
+        op_cluster_axis=0,
+        fp32_dest_acc_en=True,
+        w2_gguf_dtype=ttnn.gguf_q5_0,
+        w0_w1_gguf_dtype=w0_w1_gguf_dtype,
+    )
+
+
 @pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
 @pytest.mark.parametrize(
     "situ_beta, situ_linear_beta, error",
