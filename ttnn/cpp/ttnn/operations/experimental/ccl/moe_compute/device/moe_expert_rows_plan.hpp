@@ -154,11 +154,14 @@ using PlanOrRefusal = std::variant<ExpertRowsPlan, std::string>;
 // Weighted: the plan is the one of least estimated time (busiest core's cost per job times the jobs of the busiest
 // expert group), and with W0/W1 as GGUF records a ring position may take more cores than it has column groups, the
 // further ones down-only.
+// Real output tiles: the kernels run no padding of a position's last W2 output group (GGUF records), so the split counts
+// its real tiles; else the group is as wide as the prepared weights'.
 struct StepCosts {
     uint32_t gate_up_ns = 1;
     uint32_t down_ns = 1;
     bool weighted = false;
     bool down_only_cores = false;
+    bool real_output_tiles = false;
 };
 
 // The step costs of the weight formats (nullopt: BFLOAT4_B).

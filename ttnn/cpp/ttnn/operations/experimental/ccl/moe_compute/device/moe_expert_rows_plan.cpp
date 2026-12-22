@@ -302,8 +302,10 @@ struct Planner {
                 }
             }
             for (uint32_t output_group = 0; output_group < output_groups; ++output_group) {
-                output_prefix[output_group + 1] =
-                    output_prefix[output_group] + prepared.w2_groups.width(output_group) * w2_k_rows;
+                const uint32_t width = costs.real_output_tiles
+                                           ? std::min(shard.output_tiles - kGroupTiles * output_group, kGroupTiles)
+                                           : prepared.w2_groups.width(output_group);
+                output_prefix[output_group + 1] = output_prefix[output_group] + width * w2_k_rows;
             }
             std::vector<uint32_t> member_outputs = split_output_groups(gate_up_tiles, output_prefix);
             if (costs.weighted) {
@@ -912,7 +914,8 @@ StepCosts step_costs(
         .gate_up_ns = w0_w1_gguf_dtype ? gguf_step_ns(*w0_w1_gguf_dtype, false) : kBf4GateUpStepNs,
         .down_ns = w2_gguf_dtype ? gguf_step_ns(*w2_gguf_dtype, true) : kBf4DownStepNs,
         .weighted = true,
-        .down_only_cores = w0_w1_gguf_dtype.has_value()};
+        .down_only_cores = w0_w1_gguf_dtype.has_value(),
+        .real_output_tiles = w2_gguf_dtype.has_value()};
 }
 
 bool gguf_codebook(const GgufRecordLayout& layout) {
