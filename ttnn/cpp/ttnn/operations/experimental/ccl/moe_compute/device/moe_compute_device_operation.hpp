@@ -67,7 +67,8 @@ std::vector<Tensor> moe_compute(
     const std::optional<tt::tt_metal::DataType>& w2_gguf_dtype = std::nullopt,
     const std::optional<tt::tt_metal::DataType>& w0_w1_gguf_dtype = std::nullopt,
     const std::optional<float>& situ_beta = std::nullopt,
-    const std::optional<float>& situ_linear_beta = std::nullopt);
+    const std::optional<float>& situ_linear_beta = std::nullopt,
+    const std::optional<ttnn::Tensor>& expert_scales = std::nullopt);
 
 using ttnn::experimental::prim::get_moe_combine_cores;
 using ttnn::experimental::prim::get_moe_worker_mcast_bounding_box;

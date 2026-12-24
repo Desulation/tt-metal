@@ -258,6 +258,7 @@ MoEExpertRowsShape expert_rows_shape(
     shape.index_page_bytes = aligned_page(tensor_args.tilize_expert_indices_tensor);
     shape.mapping_page_bytes = aligned_page(tensor_args.tilize_expert_mapping_tensor);
     shape.has_bias = args.has_bias;
+    shape.has_scales = tensor_args.expert_scales.has_value();
     return shape;
 }
 
@@ -370,6 +371,46 @@ std::optional<std::string> expert_rows_host::shape_refusal(const MoEExpertRowsSh
     return std::nullopt;
 }
 
+std::optional<std::string> expert_scales_refusal(
+    const ttnn::Tensor& expert_scales,
+    uint32_t local_experts,
+    detail::MoEActivationFunction activation_type,
+    bool fp32_dest_acc_en,
+    bool has_bias,
+    bool gguf_weights) {
+    if (activation_type != detail::MoEActivationFunction::SITU) {
+        return "expert_scales needs the SITU activation";
+    }
+    if (!fp32_dest_acc_en) {
+        return "expert_scales needs fp32_dest_acc_en";
+    }
+    if (has_bias) {
+        return "expert_scales takes no expert biases";
+    }
+    if (gguf_weights) {
+        return "expert_scales takes BFLOAT4_B weights, not GGUF records";
+    }
+    if (expert_scales.device()->num_devices() != 1) {
+        return fmt::format("expert_scales runs on one device, not {}", expert_scales.device()->num_devices());
+    }
+    const auto& shape = expert_scales.logical_shape();
+    const auto& memory = expert_scales.memory_config();
+    if (expert_scales.dtype() != DataType::FLOAT32 || expert_scales.layout() != Layout::ROW_MAJOR ||
+        shape.rank() == 0 || shape[-1] != 2 * local_experts || shape.volume() != 2 * local_experts ||
+        memory.memory_layout() != TensorMemoryLayout::INTERLEAVED ||
+        memory.buffer_type() != tt::tt_metal::BufferType::DRAM) {
+        return fmt::format(
+            "expert_scales is {} {} {} {} in {}, expected FLOAT32 ROW_MAJOR [1, 1, 1, {}] INTERLEAVED in DRAM",
+            expert_scales.dtype(),
+            expert_scales.layout(),
+            shape,
+            memory.memory_layout(),
+            memory.buffer_type(),
+            2 * local_experts);
+    }
+    return std::nullopt;
+}
+
 JobCycles expert_rows_host::job_cycles(
     const MoEExpertRowsShape& shape,
     const ExpertRowsPlan& plan,
@@ -405,6 +446,21 @@ std::optional<MoEExpertRowsParams> choose_path(
             mesh_device->arch() == tt::ARCH::BLACKHOLE,
             "moe_compute: W2 as GGUF records runs on Blackhole, not {}",
             mesh_device->arch());
+        forced = ForcedKernel::ExpertRows;
+    }
+    // a pair of factors for each expert: only the expert rows path applies them
+    if (tensor_args.expert_scales.has_value()) {
+        TT_FATAL(
+            forced != ForcedKernel::Ring,
+            "moe_compute: TT_METAL_MOE_COMPUTE_KERNEL=ring does not apply expert_scales");
+        const auto refusal = expert_scales_refusal(
+            *tensor_args.expert_scales,
+            tensor_args.matmul_w0_w1_tensor.logical_shape()[2],
+            args.activation_type,
+            args.fp32_dest_acc_en,
+            args.has_bias,
+            gguf);
+        TT_FATAL(!refusal.has_value(), "moe_compute: {}", refusal.value_or(""));
         forced = ForcedKernel::ExpertRows;
     }
     if (forced == ForcedKernel::Ring) {

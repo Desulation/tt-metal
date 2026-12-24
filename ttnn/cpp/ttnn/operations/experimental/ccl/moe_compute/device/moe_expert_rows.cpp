@@ -64,7 +64,7 @@ std::vector<uint32_t> source_rows(
 constexpr uint32_t kReaderLayerWeightArgs = 5;
 // Per-core runtime args of the reader (the core index at kReaderCoreIndexArg) and of the writer before its group mask
 // (the expert group at kWriterGroupArg): an idle core's args put expert_rows::idle_core there.
-constexpr uint32_t kReaderArgs = 21, kReaderCoreIndexArg = 12;
+constexpr uint32_t kReaderArgs = 21, kReaderCoreIndexArg = 12;  // with expert_scales one more, their address
 constexpr uint32_t kWriterArgs = 9, kWriterGroupArg = 7;
 // The bank address of `layer` of prepared weights whose (layer, expert) holds tiles_per_expert tiles per bank.
 uint32_t layer_address(const ttnn::Tensor& weights, uint32_t layer, uint32_t local_experts, uint32_t tiles_per_expert) {
@@ -193,6 +193,21 @@ void MoEExpertRowsDeviceOperation::validate_on_program_cache_miss(
             args.w2_gguf_dtype.has_value(), "moe_compute expert rows: W0/W1 as GGUF records needs W2 as GGUF records");
         const auto refusal = gguf_w0_w1_refusal(
             *args.w0_w1_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shape.has_bias);
+        TT_FATAL(!refusal.has_value(), "moe_compute expert rows: {}", refusal.value_or(""));
+    }
+    TT_FATAL(
+        shape.has_scales == tensor_args.expert_scales.has_value(),
+        "moe_compute expert rows: the shape says expert_scales {}, the inputs {}",
+        shape.has_scales,
+        tensor_args.expert_scales.has_value());
+    if (shape.has_scales) {
+        const auto refusal = expert_scales_refusal(
+            *tensor_args.expert_scales,
+            shape.local_experts,
+            args.activation_type,
+            args.fp32_dest_acc_en,
+            shape.has_bias,
+            args.w2_gguf_dtype.has_value() || args.w0_w1_gguf_dtype.has_value());
         TT_FATAL(!refusal.has_value(), "moe_compute expert rows: {}", refusal.value_or(""));
     }
     const uint32_t indices_page = aligned_page(tensor_args.expert_indices_tensor);
@@ -502,7 +517,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     // job times for the deal in rows_reader.cpp, in deal units so that a group's u32 load cannot overflow
     const JobCycles cycles = job_cycles(shape, plan, num_shards, mesh_device->arch(), args.math_fidelity);
     const double job_most = std::max({cycles.stream, plan.row_tiles * cycles.row_tile, cycles.single});
-    const uint32_t ctl_words = plan.ctl_bytes / kWordBytes;
+    const uint32_t ctl_words = (shape.has_scales ? plan.ctl_scales : plan.ctl_bytes) / kWordBytes;
     double deal_unit = 1.0;
     while (job_most * ctl_words / deal_unit >= kDealLoadLimit) {
         deal_unit *= 2.0;
@@ -589,6 +604,11 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     tt::tt_metal::TensorAccessorArgs(*tensor_args.expert_scores_tensor.buffer()).append_to(reader_ct_pos);
     tt::tt_metal::TensorAccessorArgs(*tensor_args.expert_mapping_tensor.buffer()).append_to(reader_ct_pos);
     tt::tt_metal::TensorAccessorArgs(*table_tensor.buffer()).append_to(reader_ct_pos);
+    if (shape.has_scales) {
+        reader_ct.emplace_back("routing_scales", routing.scales);
+        reader_ct.emplace_back("routing_job_scales", routing.job_scales);
+        tt::tt_metal::TensorAccessorArgs(*tensor_args.expert_scales->buffer()).append_to(reader_ct_pos);
+    }
 
     tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs writer_ct = {
         {"cb_activated", cb_activated},
@@ -655,16 +675,21 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"cb_gguf_sync", cb_gguf_sync},
         {"cb_gguf_gu_sync", cb_gguf_gu_sync},
     };
-    // GGUF W2 (and W0/W1): the decodes' formats and the code that reads and decodes the records
-    tt::tt_metal::KernelDescriptor::Defines gguf_defines;
+    // code compiled in only where a call needs it: the scale factors; GGUF W2 (and W0/W1): the decodes' formats and the
+    // code that reads and decodes the records
+    tt::tt_metal::KernelDescriptor::Defines defines;
+    if (shape.has_scales) {
+        defines.emplace_back("MOE_EXPERT_SCALES", "1");
+        compute_ct.emplace_back("ctl_scales_word", ctl_words);
+    }
     if (gguf.has_value()) {
-        gguf_defines.emplace_back("MOE_W2_GGUF", "1");
-        gguf_defines.emplace_back(
+        defines.emplace_back("MOE_W2_GGUF", "1");
+        defines.emplace_back(
             "MOE_W2_GGUF_FMT", std::to_string(tt::tt_metal::experimental::gguf_traits(*args.w2_gguf_dtype).format_id));
     }
     if (gguf_w0_w1.has_value()) {
-        gguf_defines.emplace_back("MOE_W0_W1_GGUF", "1");
-        gguf_defines.emplace_back(
+        defines.emplace_back("MOE_W0_W1_GGUF", "1");
+        defines.emplace_back(
             "MOE_W0_W1_GGUF_FMT",
             std::to_string(tt::tt_metal::experimental::gguf_traits(*args.w0_w1_gguf_dtype).format_id));
     }
@@ -674,7 +699,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         .core_ranges = all_set,
         .compile_time_args = std::move(reader_ct_pos),
         .named_compile_time_args = std::move(reader_ct),
-        .defines = gguf_defines,
+        .defines = defines,
         .config =
             tt::tt_metal::DataMovementConfigDescriptor{
                 .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
@@ -696,7 +721,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         .kernel_source = std::string(kKernelDir) + kComputeKernel,
         .core_ranges = all_set,
         .named_compile_time_args = std::move(compute_ct),
-        .defines = gguf_defines,
+        .defines = defines,
         .config =
             tt::tt_metal::ComputeConfigDescriptor{
                 // GGUF W2: the decoded weight is TF32 in SrcA, whose bits past LoFi's take HiFi2; the decode and its
@@ -755,6 +780,9 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
              member.half_output ? 1u : 0u,
              member.output_tiles,
              member.first_column_group});
+        if (shape.has_scales) {
+            reader_args.push_back(tensor_args.expert_scales->buffer());
+        }
         desc.kernels[kRowsReaderKernelIdx].emplace_runtime_args(member.core, reader_args);
 
         tt::tt_metal::KernelDescriptor::RTArgList writer_args;
@@ -786,7 +814,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
             if (all_mask[linear_index / 32] & (1u << (linear_index % 32))) {
                 continue;
             }
-            std::vector<uint32_t> reader_idle(kReaderArgs, 0), writer_idle(kWriterArgs + all_mask.size(), 0);
+            std::vector<uint32_t> reader_idle(kReaderArgs + (shape.has_scales ? 1 : 0), 0);
+            std::vector<uint32_t> writer_idle(kWriterArgs + all_mask.size(), 0);
             reader_idle[kReaderCoreIndexArg] = expert_rows::idle_core;
             writer_idle[kWriterGroupArg] = expert_rows::idle_core;
             tt::tt_metal::KernelDescriptor::RTArgList reader_args, writer_args;
@@ -853,7 +882,8 @@ std::vector<ttnn::Tensor> moe_expert_rows(
     const ttnn::Tensor& expert_mapping_tensor,
     const ttnn::Tensor& w0_w1_tensor,
     const ttnn::Tensor& w2_tensor,
-    const ttnn::experimental::prim::MoEExpertRowsParams& params) {
+    const ttnn::experimental::prim::MoEExpertRowsParams& params,
+    const std::optional<ttnn::Tensor>& expert_scales) {
     using OperationType = ttnn::experimental::prim::MoEExpertRowsDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
         params,
@@ -863,7 +893,8 @@ std::vector<ttnn::Tensor> moe_expert_rows(
             .expert_scores_tensor = expert_scores_tensor,
             .expert_mapping_tensor = expert_mapping_tensor,
             .w0_w1_tensor = w0_w1_tensor,
-            .w2_tensor = w2_tensor});
+            .w2_tensor = w2_tensor,
+            .expert_scales = expert_scales});
 }
 
 }  // namespace ttnn::prim

@@ -236,6 +236,23 @@ def _gguf_w0_w1(dtype, num_layers, experts_per_device, N, hidden_size, seed=1):
     )
 
 
+def _expert_scales_tensor(mesh_device, scales, dtype=ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    """moe_compute's expert_scales from [E, 2] factors: one row-major page."""
+    return ttnn.from_torch(
+        scales.float().reshape(1, 1, 1, -1),
+        device=mesh_device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        dtype=dtype,
+        memory_config=memory_config,
+    )
+
+
+def _scaled_weights(scales, w0, w1, w2):
+    """The weights with each expert's factors multiplied in, float32."""
+    in_scale, out_scale = (scales[:, i].float().reshape(1, -1, 1, 1) for i in (0, 1))
+    return w0.float() * in_scale, w1.float() * in_scale, w2.float() * out_scale
+
+
 def _run_moe_compute_single_card_test(
     mesh_device,
     mesh_shape,
@@ -265,6 +282,7 @@ def _run_moe_compute_single_card_test(
     fp32_dest_acc_en=False,
     w2_gguf_dtype=None,
     w0_w1_gguf_dtype=None,
+    expert_scales=None,
 ):
     """
     Single-card MoE compute test body. The op is called with cluster_axis=op_cluster_axis:
@@ -507,11 +525,18 @@ def _run_moe_compute_single_card_test(
             torch.bfloat16
         )
 
+    # expert_scales [E, 2]: gate and up times [e, 0] before the activation, the expert's output times [e, 1]
+    golden_w0, golden_w1, golden_w2 = torch_w0, torch_w1, torch_w2
+    scale_kwargs = {}
+    if expert_scales is not None:
+        golden_w0, golden_w1, golden_w2 = _scaled_weights(expert_scales, torch_w0, torch_w1, torch_w2)
+        scale_kwargs = dict(expert_scales=_expert_scales_tensor(mesh_device, expert_scales))
+
     matmul_goldens = compute_matmul_golden(
         tilize_golden_outputs,
-        torch_w0,
-        torch_w1,
-        torch_w2,
+        golden_w0,
+        golden_w1,
+        golden_w2,
         num_layers,
         experts,
         num_devices,
@@ -652,6 +677,7 @@ def _run_moe_compute_single_card_test(
             fp32_dest_acc_en=fp32_dest_acc_en,
             w2_gguf_dtype=w2_gguf_dtype,
             w0_w1_gguf_dtype=w0_w1_gguf_dtype,
+            **scale_kwargs,
             **ccl_kwargs,
         )
 
@@ -2441,7 +2467,12 @@ class _Case:
         output_height_shard_dim=4,
         layers=1,
         goldens=True,
+        situ=None,
+        weights=None,
+        expert_scales=None,
     ):
+        """situ: the betas of a SITU case. weights: a function of the random (w0, w1, w2) that gives the case's.
+        expert_scales: [E, 2] factors, passed to the op and multiplied into the golden's weights."""
         torch.manual_seed(2003)
         random.seed(2003)
         self.mesh_device, self.local_experts, self.tokens, self.top_k, self.intermediate_size, self.hidden_size = (
@@ -2453,6 +2484,8 @@ class _Case:
             hidden_size,
         )
         self.act, self.limit, self.has_bias = act, limit, has_bias
+        self.situ = situ or {}
+        self.tt_expert_scales = None if expert_scales is None else _expert_scales_tensor(mesh_device, expert_scales)
         mesh_shape = (1, 1)
         output_width_shard_dim = auto_output_width_shard_dim(hidden_size)
         self.output_height_shard_dim, self.output_width_shard_dim = output_height_shard_dim, output_width_shard_dim
@@ -2491,6 +2524,8 @@ class _Case:
             create_torch_w1(layers, local_experts, hidden_size, intermediate_size),
             create_torch_w2(layers, local_experts, intermediate_size, hidden_size),
         )
+        if weights is not None:
+            w0, w1, w2 = weights(w0, w1, w2)
         b0 = b1 = b2 = None
         if has_bias:
             b0 = (torch.randn(layers, local_experts, intermediate_size) * 0.12).to(torch.bfloat16)
@@ -2509,7 +2544,9 @@ class _Case:
         def bfp4_rounded_bias(bias):
             return None if bias is None else torch.stack([_bfp4_round(bias[layer].float()) for layer in range(layers)])
 
-        rounded_w0, rounded_w1, rounded_w2 = (bfp4_rounded_weights(weights) for weights in (w0, w1, w2))
+        rounded_w0, rounded_w1, rounded_w2 = (bfp4_rounded_weights(w) for w in (w0, w1, w2))
+        if expert_scales is not None:
+            rounded_w0, rounded_w1, rounded_w2 = _scaled_weights(expert_scales, rounded_w0, rounded_w1, rounded_w2)
         self.golden = (
             None
             if not goldens
@@ -2528,6 +2565,7 @@ class _Case:
                 torch_b2=bfp4_rounded_bias(b2),
                 activation_type=act,
                 activation_limit=limit,
+                **self.situ,
             ).float()
         )
         w0_w1_mem_config, w2_mem_config, _, _ = get_weight_mem_configs(
@@ -2644,8 +2682,19 @@ class _Case:
             compute_only=compute_only,
             cluster_axis=cluster_axis,
             optional_output_tensor=out,
+            **self.situ,
+            **({} if self.tt_expert_scales is None else dict(expert_scales=self.tt_expert_scales)),
             **precision,
         )
+
+    def combined(self, **precision):
+        """The combine output of one call, bf16 [top_k, tokens, hidden_size]."""
+        out = self.new_combine_output()
+        outs = self.call(compute_only=False, out=out, cluster_axis=0, **precision)
+        rows = ttnn.to_torch(outs[5]).reshape(self.top_k, self.tokens, self.hidden_size)
+        for tensor in (outs[0], outs[1], outs[2], outs[4], outs[5]):
+            ttnn.deallocate(tensor)
+        return rows
 
     def new_combine_output(self):
         return ttnn.from_torch(
@@ -3255,3 +3304,150 @@ def test_moe_compute_expert_rows_row_tiles_refused_on_wormhole(mesh_device, mesh
 
     _, added = _programs_added(mesh_device, refused_call)
     assert added == 0, f"a refused call added {added} programs to the program cache"
+
+
+# ---- expert rows path with a pair of factors for each expert (expert_scales) ----
+
+
+def _structured_weights_for(scales):
+    """_clamp_boundary_weights divided by the power of two nearest to each expert's factors: exact in BFP4, and with the
+    factors gate and up reach about +-16 and +-32, by another amount for each expert."""
+
+    def weights(layers, experts, hidden, intermediate):
+        gate, up, down = _clamp_boundary_weights(layers, experts, hidden, intermediate)
+        in_exp, out_exp = (torch.exp2(-torch.round(torch.log2(scales[:, i]))).reshape(1, -1, 1, 1) for i in (0, 1))
+        return (gate * in_exp).bfloat16(), (up * in_exp).bfloat16(), (down * out_exp).bfloat16()
+
+    return weights
+
+
+@pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+@pytest.mark.parametrize(
+    "tokens, experts, top_k, hidden_size, N, row_tiles",
+    [
+        (1, 16, 8, 768, 512, None),
+        (1, 16, 8, 2304, 1152, None),
+        (64, 2, 2, 768, 512, 2),
+        (512, 16, 8, 768, 512, None),
+        (512, 16, 8, 768, 512, 1),
+    ],
+    ids=["t1", "t1_h2304", "t64_e2", "t512", "t512_row1"],
+)
+def test_moe_compute_single_card_situ_scales(
+    mesh_device, mesh_shape, tokens, experts, top_k, hidden_size, N, row_tiles, monkeypatch
+):
+    """Random factors as small as Inkling 2's, another pair for each expert: jobs of one row tile, of several (held
+    weights), and several jobs of one expert."""
+    _skip_unless_blackhole(mesh_device)
+    if row_tiles is not None:
+        monkeypatch.setenv(_ROW_TILES_ENV, str(row_tiles))
+    scales = 3.8e-5 + (2.8e-4 - 3.8e-5) * torch.rand(experts, 2, generator=torch.Generator().manual_seed(7))
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=experts,
+        tokens_per_device=tokens,
+        selected_experts_k=top_k,
+        N=N,
+        hidden_size=hidden_size,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(hidden_size),
+        dtype=ttnn.bfloat16,
+        activation_type=MoEActivationFunction.SITU,
+        **_SITU_BETAS,
+        compute_only=False,
+        weight_initializer=_structured_weights_for(scales),
+        math_fidelity=ttnn.MathFidelity.LoFi,
+        fp32_dest_acc_en=True,
+        expert_scales=scales,
+    )
+
+
+def _power_of_two_scales(experts, shift=0):
+    e = torch.arange(experts)
+    return torch.stack([torch.exp2(-(7.0 + (e + shift) % 5)), torch.exp2(-(6.0 + (e + shift) % 3))], -1)
+
+
+def _divided_by(scales):
+    return lambda w0, w1, w2: tuple(w.bfloat16() for w in _scaled_weights(1 / scales, w0, w1, w2))
+
+
+def _situ_case(mesh_device, experts, tokens, top_k, **kwargs):
+    return _Case(
+        mesh_device, experts, tokens, top_k, 512, 768, act=MoEActivationFunction.SITU, situ=_SITU_BETAS, **kwargs
+    )
+
+
+@pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+@pytest.mark.parametrize("tokens, experts, top_k, row_tiles", [(1, 16, 8, 1), (64, 2, 2, 2)], ids=["t1", "t64_e2"])
+def test_moe_compute_situ_scales_powers_of_two(mesh_device, mesh_shape, tokens, experts, top_k, row_tiles):
+    """Dense weights divided by power-of-two factors, with the factors: bit for bit the undivided weights' rows."""
+    _skip_unless_blackhole(mesh_device)
+    precision = _PRECISION_MODES["lofi_fp32"]
+    scales = _power_of_two_scales(experts)
+    with _kernel("expert_rows"), _env(_ROW_TILES_ENV, row_tiles):
+        want = _situ_case(mesh_device, experts, tokens, top_k).combined(**precision)
+        scaled = _situ_case(mesh_device, experts, tokens, top_k, weights=_divided_by(scales), expert_scales=scales)
+        got = scaled.combined(**precision)
+    assert float(want.float().abs().max()) > 0, "the reference rows are all zero"
+    rel = scaled.combine_rel_l2(got)
+    assert rel <= 0.05, f"rel L2 against the golden {rel}"
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16)), _mismatch(got, want)
+
+
+@pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_scales_program_cache(mesh_device, mesh_shape):
+    """Other factors in another buffer run the cached programs and are applied. The first call with factors compiles one
+    program beside those of the calls without."""
+    _skip_unless_blackhole(mesh_device)
+    precision = _PRECISION_MODES["lofi_fp32"]
+    first, second = _power_of_two_scales(16), _power_of_two_scales(16, shift=1)
+    with _kernel("expert_rows"), _env(_ROW_TILES_ENV, 1):
+        case = _situ_case(mesh_device, 16, 1, 8, weights=_divided_by(first), expert_scales=first)
+        plain = _situ_case(mesh_device, 16, 1, 8, weights=lambda *w: _scaled_weights(second / first, *w))
+        want_first = _situ_case(mesh_device, 16, 1, 8).combined(**precision)
+        want_second = plain.combined(**precision)
+        assert not torch.equal(want_first, want_second), "the two sets of factors must give different rows"
+        got_first, added = _programs_added(mesh_device, lambda: case.combined(**precision))
+        assert added == 1, f"the first call with factors added {added} programs, expected 1 (the placement's is shared)"
+        kept = case.tt_expert_scales  # stays allocated, so the second table has another address
+        case.tt_expert_scales = _expert_scales_tensor(mesh_device, second)
+        assert case.tt_expert_scales.buffer_address() != kept.buffer_address(), "the tables share an address"
+        got_second, added = _programs_added(mesh_device, lambda: case.combined(**precision))
+        assert added == 0, f"other factors added {added} programs, expected 0"
+    assert torch.equal(got_first, want_first), f"first factors: {_mismatch(got_first, want_first)}"
+    assert torch.equal(got_second, want_second), f"second factors: {_mismatch(got_second, want_second)}"
+
+
+_BAD_SCALES = {
+    # id: (table entries, table format, call arguments)
+    "silu": (2, {}, dict(activation_type=MoEActivationFunction.SILU, situ_beta=None, situ_linear_beta=None)),
+    "bf16_dest": (2, {}, dict(fp32_dest_acc_en=False)),
+    "bias": (2, {}, dict(has_bias=True)),
+    "gguf": (2, {}, dict(w2_gguf_dtype=ttnn.gguf_q5_0)),
+    "one_expert_more": (4, {}, {}),
+    "bfloat16": (2, dict(dtype=ttnn.bfloat16), {}),
+    "l1": (2, dict(memory_config=ttnn.L1_MEMORY_CONFIG), {}),
+    "ring": (2, {}, {}),
+}
+
+
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+@pytest.mark.parametrize("bad", list(_BAD_SCALES))
+def test_moe_compute_scales_refusals(mesh_device, mesh_shape, expect_error, bad, monkeypatch):
+    """A call the factors cannot be applied in is refused, never run without them."""
+    _skip_unless_blackhole(mesh_device)
+    if bad == "ring":
+        monkeypatch.setenv(_KERNEL_ENV, "ring")
+    entries, table_format, overrides = _BAD_SCALES[bad]
+    call = dict(activation_type=MoEActivationFunction.SITU, **_SITU_BETAS, fp32_dest_acc_en=True)
+    call.update(overrides)
+    table = _expert_scales_tensor(mesh_device, torch.ones(entries // 2, 2), **table_format)
+    before = mesh_device.num_program_cache_entries()
+    with expect_error(RuntimeError, "expert_scales"):
+        _call_moe_compute_for_rejection(mesh_device, expert_scales=table, **call)
+    after = mesh_device.num_program_cache_entries()
+    assert after == before, f"a rejected call changed the program cache: {before} -> {after} entries"

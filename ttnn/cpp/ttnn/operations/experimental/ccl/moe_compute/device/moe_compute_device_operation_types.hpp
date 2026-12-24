@@ -128,6 +128,9 @@ struct MoEComputeInputs {
     const ttnn::Tensor& matmul_w0_w1_tensor;
     const ttnn::Tensor& matmul_w2_tensor;
     const std::optional<ttnn::Tensor>& optional_output_tensor;
+    // FLOAT32 ROW_MAJOR [1, 1, 1, 2E], DRAM: for each local expert the factor of its gate and up projections before the
+    // activation, then the factor of its output. Only the expert rows path applies them.
+    const std::optional<ttnn::Tensor>& expert_scales;
 };
 
 }  // namespace ttnn::experimental::prim

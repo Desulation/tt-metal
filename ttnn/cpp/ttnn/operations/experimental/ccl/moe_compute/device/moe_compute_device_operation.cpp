@@ -588,7 +588,8 @@ std::vector<ttnn::Tensor> moe_compute(
     const std::optional<tt::tt_metal::DataType>& w2_gguf_dtype,
     const std::optional<tt::tt_metal::DataType>& w0_w1_gguf_dtype,
     const std::optional<float>& situ_beta,
-    const std::optional<float>& situ_linear_beta) {
+    const std::optional<float>& situ_linear_beta,
+    const std::optional<ttnn::Tensor>& expert_scales) {
     using OperationType = ttnn::experimental::prim::MoEComputeDeviceOperation;
 
     const auto& input_shape = tilize_input_tensor.tensor_spec().logical_shape();
@@ -799,7 +800,8 @@ std::vector<ttnn::Tensor> moe_compute(
         .tilize_expert_mapping_tensor = tilize_expert_mapping_tensor,
         .matmul_w0_w1_tensor = matmul_w0_w1_tensor,
         .matmul_w2_tensor = matmul_w2_tensor,
-        .optional_output_tensor = optional_output_tensor};
+        .optional_output_tensor = optional_output_tensor,
+        .expert_scales = expert_scales};
     const auto params = experimental::prim::select_moe_compute_expert_rows(attributes, tensor_args);
     if (!params.has_value()) {
         return ttnn::device_operation::launch<OperationType>(attributes, tensor_args);
@@ -812,7 +814,8 @@ std::vector<ttnn::Tensor> moe_compute(
         tilize_expert_mapping_tensor,
         matmul_w0_w1_tensor,
         matmul_w2_tensor,
-        *params);
+        *params,
+        expert_scales);
     return ttnn::device_operation::launch<experimental::prim::MoEComputePlaceDeviceOperation>(
         attributes,
         experimental::prim::MoEComputePlaceInputs{

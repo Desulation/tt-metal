@@ -92,6 +92,7 @@ struct RoutingLayout {
     uint32_t active_experts = 0, expert_rows = 0, expert_first_rows = 0;
     uint32_t table = 0, row_tokens = 0;  // the table block (expert_rows::table_layout) and its row tokens
     uint32_t jobs = 0, entry_areas = 0, size = 0;
+    uint32_t scales = 0, job_scales = 0;  // expert_scales: its page, and each table job's two factors
 };
 
 // Circular buffer bytes per core of one plan.
@@ -130,6 +131,7 @@ struct Buffering {
     // hidden tiles per x chunk, the most one core owns of a chunk, weight blocks per chunk unit, W2 rows per chunk
     uint32_t chunk_tiles = 0, chunk_piece_max = 0, chunk_blocks = 0, w2_chunk_rows = 0;
     uint32_t ctl_bytes = 0;
+    uint32_t ctl_scales = 0;  // with expert_scales: cb_ctl's byte offset of the factors of the group's jobs
 };
 
 // A plan: its buffering, core split and placement.

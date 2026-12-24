@@ -82,6 +82,14 @@ constexpr uint32_t deal_stream = get_named_compile_time_arg_val("deal_stream");
 constexpr uint32_t deal_row_tile = get_named_compile_time_arg_val("deal_row_tile");
 constexpr uint32_t deal_single = get_named_compile_time_arg_val("deal_single");
 
+#if MOE_EXPERT_SCALES
+// cb_routing byte offsets: the root's copy of the expert_scales page, and the factors of each job of the table
+constexpr uint32_t routing_scales = get_named_compile_time_arg_val("routing_scales");
+constexpr uint32_t routing_job_scales = get_named_compile_time_arg_val("routing_job_scales");
+using expert_rows::scale_pair_bytes;
+using expert_rows::scale_pair_words;
+#endif
+
 constexpr uint32_t bias_rows = has_bias ? 1 : 0;  // the bias K row of the prepared weights
 // jobs of several row tiles: held units, padded passes, per-job row tiles
 constexpr bool weight_stationary = row_tiles > 1;
@@ -505,6 +513,19 @@ FORCE_INLINE void write_table_head(
     asm volatile("" ::: "memory");  // the table's stores are issued before NoC commands send it
 }
 
+#if MOE_EXPERT_SCALES
+// Each job's factors, in table order: the other cores read them with the jobs, so the root alone reads the page.
+FORCE_INLINE void write_job_scales(const tt_l1_ptr JobRecord* jobs, uint32_t routing, uint32_t table_jobs) {
+    const tt_l1_ptr uint32_t* expert_scales = reinterpret_cast<const tt_l1_ptr uint32_t*>(routing + routing_scales);
+    tt_l1_ptr uint32_t* job_scales = reinterpret_cast<tt_l1_ptr uint32_t*>(routing + routing_job_scales);
+    for (uint32_t job = 0; job < table_jobs; ++job) {
+        const uint32_t expert = jobs[job].expert;
+        job_scales[scale_pair_words * job] = expert_scales[scale_pair_words * expert];
+        job_scales[scale_pair_words * job + 1] = expert_scales[scale_pair_words * expert + 1];
+    }
+}
+#endif
+
 // Every other core of the program: the table is ready.
 FORCE_INLINE void signal_table_ready(const Noc& noc, const CommonArgs& common, uint32_t root_x, uint32_t root_y) {
     Semaphore<> table_ready(sem_table);
@@ -558,6 +579,9 @@ FORCE_INLINE uint32_t build_routing_table(
     } else {
         table_jobs = list_jobs_in_expert_order(table);
     }
+#if MOE_EXPERT_SCALES
+    write_job_scales(table.jobs, routing, table_jobs);
+#endif
     write_table_head(table, routing, ctl, table_jobs);
     signal_table_ready(noc, common, root_x, root_y);
     // drained before this kernel ends
@@ -591,6 +615,14 @@ FORCE_INLINE uint32_t read_routing_table(const Noc& noc, uint32_t routing, uint3
             expert_rows::align_up(routed_rows * expert_rows::u16_bytes, l1_alignment),
             {.noc_x = root_x, .noc_y = root_y, .addr = routing + routing_table + table_block.row_tokens},
             {});
+#if MOE_EXPERT_SCALES
+        noc.async_read(
+            UnicastEndpoint{},
+            CoreLocalMem<uint32_t>(routing + routing_job_scales),
+            expert_rows::align_up(table_jobs * scale_pair_bytes, l1_alignment),
+            {.noc_x = root_x, .noc_y = root_y, .addr = routing + routing_job_scales},
+            {});
+#endif
         noc.async_read_barrier();
     }
     return table_jobs;
@@ -606,8 +638,9 @@ FORCE_INLINE GroupJobs group_jobs(uint32_t routing, uint32_t group, uint32_t tab
         table_jobs);
 }
 
-// The compute's ctl tile: this group's job count and (weight_stationary) the row tiles of each of its jobs.
-FORCE_INLINE void publish_group_jobs(CircularBuffer& cb_ctl, const GroupJobs& jobs) {
+// The compute's ctl tile: this group's job count, (weight_stationary) the row tiles of each of its jobs, and with
+// expert_scales from word ctl_words the factors of each of its jobs.
+FORCE_INLINE void publish_group_jobs(CircularBuffer& cb_ctl, const GroupJobs& jobs, uint32_t routing) {
     cb_ctl.reserve_back(1);
     volatile tt_l1_ptr uint32_t* group_ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_ctl.get_write_ptr());
     group_ctl[0] = jobs.count;
@@ -617,6 +650,14 @@ FORCE_INLINE void publish_group_jobs(CircularBuffer& cb_ctl, const GroupJobs& jo
             group_ctl[1 + job] = expert_rows::row_tiles_of(jobs.rows(job));
         }
     }
+#if MOE_EXPERT_SCALES
+    const tt_l1_ptr uint32_t* job_scales = reinterpret_cast<const tt_l1_ptr uint32_t*>(routing + routing_job_scales);
+    for (uint32_t job = 0; job < jobs.count; ++job) {
+        const uint32_t table_job = jobs.at(job);
+        group_ctl[ctl_words + scale_pair_words * job] = job_scales[scale_pair_words * table_job];
+        group_ctl[ctl_words + scale_pair_words * job + 1] = job_scales[scale_pair_words * table_job + 1];
+    }
+#endif
     cb_ctl.push_back(1);
 }
 
@@ -1090,6 +1131,9 @@ void kernel_main() {
     const bool half_output = get_arg_val<uint32_t>(arg++) == 1;
     [[maybe_unused]] const uint32_t output_tiles = get_arg_val<uint32_t>(arg++);        // real W2 output tiles
     [[maybe_unused]] const uint32_t first_column_group = get_arg_val<uint32_t>(arg++);  // in this ring position
+#if MOE_EXPERT_SCALES
+    const uint32_t scales_addr = get_arg_val<uint32_t>(arg++);
+#endif
     if (core_index == expert_rows::idle_core) {
         return;
     }
@@ -1107,6 +1151,18 @@ void kernel_main() {
     const auto mapping = TensorAccessor(mapping_args, mapping_addr, mapping_page_bytes);
     const auto indices = TensorAccessor(indices_args, indices_addr, index_page_bytes);
     const auto scores = TensorAccessor(scores_args, scores_addr, index_page_bytes);
+#if MOE_EXPERT_SCALES
+    if (root) {  // read_routing_inputs' barrier waits for it
+        constexpr auto scales_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
+        constexpr uint32_t page_bytes = expert_rows::align_up(local_experts * scale_pair_bytes, dram_alignment);
+        noc.async_read(
+            TensorAccessor(scales_args, scales_addr, page_bytes),
+            CoreLocalMem<uint32_t>(routing + routing_scales),
+            local_experts * scale_pair_bytes,
+            {.page_id = 0},
+            {});
+    }
+#endif
     read_routing_inputs(noc, mapping, indices, scores, routing, range, device_id);
     map_to_local_experts(routing, range, device_id);
     const EntryArea area = entry_area(routing, core_index, area_bytes, capacity);
@@ -1122,7 +1178,7 @@ void kernel_main() {
     asm volatile("" ::: "memory");  // every table store above is issued before the CB is pushed
     cb_routing.push_back(1);
     const GroupJobs jobs = group_jobs(routing, group, table_jobs);
-    publish_group_jobs(cb_ctl, jobs);
+    publish_group_jobs(cb_ctl, jobs, routing);
     if (jobs.count == 0) {
         noc.async_write_barrier();  // the root's table block
         return;

@@ -199,17 +199,33 @@ FORCE_INLINE void pack_slot(uint32_t cb_id, uint32_t tiles) {
     cb.push_back(group_tiles);
 }
 
+// The FP32 bits of a job's two factors (expert_scales); empty without them.
+struct JobScales {
+#if MOE_EXPERT_SCALES
+    uint32_t in, out;
+#endif
+};
+
 // Activation of a group `width` tiles wide on the packer's SFPU; DEST 0 (and 2 for a full group) -> cb_activated from
-// first_tile. The SEMWAIT also stalls CFG so that TT_SETC16 waits for math, as in compute.cpp.
-FORCE_INLINE void pack_activation(uint32_t width, uint32_t first_tile) {
+// first_tile. With expert_scales the job's factors are applied around it: the down projection is linear, so the factor of
+// the expert's output goes here too. The SEMWAIT also stalls CFG so that TT_SETC16 waits for math, as in compute.cpp.
+FORCE_INLINE void pack_activation(uint32_t width, uint32_t first_tile, [[maybe_unused]] const JobScales& scales = {}) {
     PACK(TTI_SEMWAIT(
         p_stall::STALL_TDMA | p_stall::STALL_CFG, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+#if MOE_EXPERT_SCALES
+    if (width == group_tiles) {
+        ::moe_activation::PackActivation<activation_function, /*kPairs=*/2>::compute_scaled(scales.in, scales.out);
+    } else {
+        ::moe_activation::PackActivation<activation_function, /*kPairs=*/1>::compute_scaled(scales.in, scales.out);
+    }
+#else
     if (width == group_tiles) {
         ::moe_activation::PackActivation<activation_function, /*kPairs=*/2>::compute();
     } else {
         ::moe_activation::PackActivation<activation_function, /*kPairs=*/1>::compute();
     }
+#endif
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     pack_tile<true>(0, cb_activated_id, first_tile);
     if (width == group_tiles) {
@@ -237,7 +253,8 @@ FORCE_INLINE void init_gate_up_projection() {
 
 // Gate/up projection and activation of a job of one row tile: x in chunks of single_chunk_tiles, each column group's
 // weights in whole runs from the stream.
-FORCE_INLINE void gate_up_one_row_tile(const CoreGroups& groups, WeightStream& weights, PackTarget& pack_target) {
+FORCE_INLINE void gate_up_one_row_tile(
+    const CoreGroups& groups, WeightStream& weights, PackTarget& pack_target, const JobScales& scales) {
     CircularBuffer cb_x(cb_x_id);
     CircularBuffer cb_activated(cb_activated_id);
     init_gate_up_projection();
@@ -268,7 +285,7 @@ FORCE_INLINE void gate_up_one_row_tile(const CoreGroups& groups, WeightStream& w
             weights.end_run();
             tile_regs_commit();
             if (last) {
-                pack_activation(width, expert_rows::group_columns * column_group);
+                pack_activation(width, expert_rows::group_columns * column_group, scales);
             } else {
                 pack_slot(cb_partials_id, width);
             }
@@ -285,7 +302,8 @@ FORCE_INLINE void gate_up_one_row_tile(const CoreGroups& groups, WeightStream& w
 
 // Gate/up projection and activation of a job of job_row_tiles row tiles: x chunk slot = [hidden tile of the chunk][row
 // tile], activated tiles -> cb_activated [row tile][activated_tiles]; each weight unit is held for all row tiles.
-FORCE_INLINE void gate_up_row_tiles(uint32_t job_row_tiles, const CoreGroups& groups, PackTarget& pack_target) {
+FORCE_INLINE void gate_up_row_tiles(
+    uint32_t job_row_tiles, const CoreGroups& groups, PackTarget& pack_target, const JobScales& scales) {
     CircularBuffer cb_x(cb_x_id);
     CircularBuffer cb_w(cb_w_id);
     CircularBuffer cb_activated(cb_activated_id);
@@ -320,7 +338,8 @@ FORCE_INLINE void gate_up_row_tiles(uint32_t job_row_tiles, const CoreGroups& gr
                 }
                 tile_regs_commit();
                 if (last) {
-                    pack_activation(width, row_tile * activated_tiles + expert_rows::group_columns * column_group);
+                    pack_activation(
+                        width, row_tile * activated_tiles + expert_rows::group_columns * column_group, scales);
                 } else {
                     pack_slot(cb_partials_id, width);
                 }
@@ -626,6 +645,19 @@ FORCE_INLINE uint32_t row_tiles_of_job(uint32_t job) {
     return weight_stationary ? CircularBuffer(cb_ctl_id).read_tile_value(0, 1 + job) : 1;
 }
 
+// the factors of this group's job `job` (cb_ctl, rows_reader.cpp)
+FORCE_INLINE JobScales scales_of_job([[maybe_unused]] uint32_t job) {
+#if MOE_EXPERT_SCALES
+    constexpr uint32_t ctl_scales_word = get_named_compile_time_arg_val("ctl_scales_word");
+    const uint32_t word = ctl_scales_word + expert_rows::scale_pair_words * job;
+    CircularBuffer cb_ctl(cb_ctl_id);
+    const uint32_t in = cb_ctl.read_tile_value(0, word);
+    return {in, cb_ctl.read_tile_value(0, word + 1)};
+#else
+    return {};
+#endif
+}
+
 FORCE_INLINE void gate_up_projection(
     uint32_t job, const CoreGroups& groups, WeightStream& weights, PackTarget& pack_target) {
 #if MOE_W0_W1_GGUF
@@ -634,9 +666,9 @@ FORCE_INLINE void gate_up_projection(
 #endif
     const uint32_t job_row_tiles = row_tiles_of_job(job);
     if (job_row_tiles == 1) {
-        gate_up_one_row_tile(groups, weights, pack_target);
+        gate_up_one_row_tile(groups, weights, pack_target, scales_of_job(job));
     } else {
-        gate_up_row_tiles(job_row_tiles, groups, pack_target);
+        gate_up_row_tiles(job_row_tiles, groups, pack_target, scales_of_job(job));
     }
 }
 

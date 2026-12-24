@@ -58,6 +58,13 @@ struct LayoutCursor {
     }
 };
 
+// The most jobs of a call: at most 32 row_tiles rows of one expert each, so at most one partial job per expert plus the
+// full ones.
+uint32_t jobs_most(const MoEExpertRowsShape& shape, uint32_t row_tiles) {
+    const uint32_t routed_rows = shape.tokens * shape.top_k;
+    return std::min(routed_rows, shape.local_experts + routed_rows / (expert_rows::tile_rows * row_tiles));
+}
+
 RoutingLayout routing_layout(
     const MoEExpertRowsShape& shape,
     uint32_t program_cores,
@@ -83,6 +90,10 @@ RoutingLayout routing_layout(
     layout.row_tokens = layout.table + block.row_tokens;
     layout.jobs = cursor.take(shape.tokens * shape.top_k * sizeof(expert_rows::JobRecord));
     layout.entry_areas = cursor.take(program_cores * area_bytes);
+    if (shape.has_scales) {
+        layout.scales = cursor.take(shape.local_experts * expert_rows::scale_pair_bytes);
+        layout.job_scales = cursor.take(jobs_most(shape, 1) * expert_rows::scale_pair_bytes);
+    }
     layout.size = cursor.end;
     return layout;
 }
@@ -103,6 +114,15 @@ uint32_t weight_cb_blocks(uint32_t chunk_blocks, uint32_t block_slots) {
 // cb_ctl: u32 job count, then with several row tiles per job the row tiles of each of the group's jobs
 uint32_t ctl_cb_bytes(uint32_t words, uint32_t dram_alignment) {
     return align_to_part(kWordBytes * words, dram_alignment);
+}
+
+// With expert_scales: the two factors of each of the group's jobs (at most group_jobs) after the rest of cb_ctl.
+void add_ctl_scales(
+    const MoEExpertRowsShape& shape, Buffering& buffering, uint32_t group_jobs, uint32_t dram_alignment) {
+    if (shape.has_scales) {
+        buffering.ctl_scales = buffering.ctl_bytes;
+        buffering.ctl_bytes += align_to_part(group_jobs * expert_rows::scale_pair_bytes, dram_alignment);
+    }
 }
 
 // The CBs of a buffering choice, when they fit cb_budget bytes per core.
@@ -435,7 +455,7 @@ struct Planner {
                         expert_groups,
                         l1_alignment,
                         dram_alignment);
-                    const Buffering buffering{
+                    Buffering buffering{
                         .row_tiles = 1,
                         .x_slots = x_slots,
                         .intermediate_slots = intermediate_slots,
@@ -446,6 +466,7 @@ struct Planner {
                             expert_rows::run_blocks(kGroupTiles, hidden_tiles + shape.bias_rows(), split.block_tiles),
                         .w2_chunk_rows = shape.intermediate_tiles(),
                         .ctl_bytes = ctl_cb_bytes(1, dram_alignment)};
+                    add_ctl_scales(shape, buffering, tt::div_up(jobs_most(shape, 1), expert_groups), dram_alignment);
                     auto plan = make_plan(split, buffering, expert_groups, routing);
                     if (plan.has_value()) {
                         return plan;
@@ -478,7 +499,7 @@ struct Planner {
                 for (const uint32_t chunk : chunks) {
                     const uint32_t chunk_blocks =
                         expert_rows::run_blocks(kGroupTiles, chunk + shape.bias_rows(), split.block_tiles);
-                    const Buffering buffering{
+                    Buffering buffering{
                         .row_tiles = row_tiles,
                         .x_slots = kChunkXSlots,
                         .intermediate_slots = kChunkIntermediateSlots,
@@ -488,6 +509,8 @@ struct Planner {
                         .chunk_blocks = chunk_blocks,
                         .w2_chunk_rows = chunk_blocks * split.block_tiles / kGroupTiles - shape.bias_rows(),
                         .ctl_bytes = ctl_bytes};
+                    // the deal gives a group at most the jobs that its list of row tiles holds
+                    add_ctl_scales(shape, buffering, ctl_bytes / kWordBytes - 1, dram_alignment);
                     auto plan = make_plan(split, buffering, expert_groups, routing);
                     if (plan.has_value()) {
                         return plan;

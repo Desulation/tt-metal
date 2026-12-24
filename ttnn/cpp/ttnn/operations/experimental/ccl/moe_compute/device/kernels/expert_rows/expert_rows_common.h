@@ -118,6 +118,11 @@ struct JobRecord {
 constexpr uint32_t job_record_bytes = sizeof(JobRecord);
 static_assert(job_record_bytes == 3 * u16_bytes, "job records are packed u16 triples");
 
+// moe_compute's expert_scales: per expert (and in the routing scratch and cb_ctl per job) the FP32 bits of the factor
+// of the gate and up projections, then of the factor of the expert's output.
+constexpr uint32_t scale_pair_words = 2;
+constexpr uint32_t scale_pair_bytes = scale_pair_words * sizeof(uint32_t);
+
 // This expert group's `count` jobs in the routing table. Weight-stationary jobs of a group are contiguous from `first`;
 // otherwise the group's job j is table job group + expert_groups * j.
 template <bool weight_stationary, uint32_t expert_groups, typename JobRecords>

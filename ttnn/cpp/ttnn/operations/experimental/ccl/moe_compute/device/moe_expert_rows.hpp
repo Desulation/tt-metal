@@ -38,6 +38,7 @@ struct MoEExpertRowsShape {
     uint32_t index_page_bytes = 0;    // aligned page of the indices / scores tensors (one token's top-k)
     uint32_t mapping_page_bytes = 0;  // aligned page of the expert mapping tensor (one device's row)
     bool has_bias = false;
+    bool has_scales = false;  // MoEComputeInputs::expert_scales
 
     uint32_t hidden_tiles() const { return hidden_size / tt::constants::TILE_WIDTH; }
     uint32_t intermediate_tiles() const { return intermediate_size / tt::constants::TILE_WIDTH; }
@@ -63,7 +64,7 @@ struct MoEExpertRowsParams {
     auto attributes() const {
         using ttsl::reflection::Attribute;
         std::vector<std::tuple<std::string, Attribute>> attrs;
-        attrs.reserve(21);
+        attrs.reserve(23);
         attrs.emplace_back("hidden_size", shape.hidden_size);
         attrs.emplace_back("intermediate_size", shape.intermediate_size);
         attrs.emplace_back("local_experts", shape.local_experts);
@@ -74,6 +75,7 @@ struct MoEExpertRowsParams {
         attrs.emplace_back("index_page_bytes", shape.index_page_bytes);
         attrs.emplace_back("mapping_page_bytes", shape.mapping_page_bytes);
         attrs.emplace_back("has_bias", shape.has_bias);
+        attrs.emplace_back("has_scales", shape.has_scales);
         attrs.emplace_back("layer_id", layer_id);
         attrs.emplace_back("cluster_axis", cluster_axis);
         attrs.emplace_back("cb_budget", cb_budget);
@@ -97,6 +99,7 @@ struct MoEExpertRowsInputs {
     const ttnn::Tensor& expert_mapping_tensor;
     const ttnn::Tensor& w0_w1_tensor;
     const ttnn::Tensor& w2_tensor;
+    const std::optional<ttnn::Tensor>& expert_scales;
 };
 
 struct MoEExpertRowsFactory {
@@ -142,6 +145,7 @@ struct MoEComputePlaceInputs {
     const ttnn::Tensor& routing_table_tensor;
 
     MoEComputeInputs moe_compute_inputs() const {
+        static const std::optional<ttnn::Tensor> no_expert_scales;  // the rows have them already
         return {
             tilize_input_tensor,
             tilize_expert_indices_tensor,
@@ -149,7 +153,8 @@ struct MoEComputePlaceInputs {
             tilize_expert_mapping_tensor,
             matmul_w0_w1_tensor,
             matmul_w2_tensor,
-            optional_output_tensor};
+            optional_output_tensor,
+            no_expert_scales};
     }
 };
 
@@ -194,6 +199,15 @@ struct MoEComputePlaceDeviceOperation {
 std::optional<MoEExpertRowsParams> select_moe_compute_expert_rows(
     const MoEComputeParams& args, const MoEComputeInputs& tensor_args);
 
+// Why the expert rows path cannot apply `expert_scales` in such a call, or nullopt.
+std::optional<std::string> expert_scales_refusal(
+    const ttnn::Tensor& expert_scales,
+    uint32_t local_experts,
+    detail::MoEActivationFunction activation_type,
+    bool fp32_dest_acc_en,
+    bool has_bias,
+    bool gguf_weights);
+
 }  // namespace ttnn::experimental::prim
 
 namespace ttnn::prim {
@@ -207,6 +221,7 @@ std::vector<ttnn::Tensor> moe_expert_rows(
     const ttnn::Tensor& expert_mapping_tensor,
     const ttnn::Tensor& w0_w1_tensor,
     const ttnn::Tensor& w2_tensor,
-    const ttnn::experimental::prim::MoEExpertRowsParams& params);
+    const ttnn::experimental::prim::MoEExpertRowsParams& params,
+    const std::optional<ttnn::Tensor>& expert_scales = std::nullopt);
 
 }  // namespace ttnn::prim

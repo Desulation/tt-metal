@@ -138,6 +138,13 @@ void bind_moe_compute(nb::module_& mod) {
           (``prepare_w0_w1_gguf_tensor_for_moe_compute``), decoded on the device; needs ``w2_gguf_dtype``. Part of the
           program cache key.
 
+        - ``expert_scales`` (optional): two factors for each local expert, FLOAT32 ROW_MAJOR ``[1, 1, 1, 2E]``
+          interleaved in DRAM: ``in`` and ``out`` of expert 0, then of expert 1, ... The output is
+          ``out * down(act(in * gate(x), in * up(x)))``. For weights stored without their factors, which a 4-bit
+          rounding of the product would lose. The expert rows path on one device only, with ``SITU``,
+          ``fp32_dest_acc_en`` and BFLOAT4_B weights without biases: any other call fails. Whether it is given is
+          part of the program cache key, its values are not.
+
         - ``compute_only`` (default ``False``): When ``True``, run only the expert
           matmuls and skip the A2A combine. The op then returns **5** tensors (the
           matmul output is the final output, slot 4) instead of 6, and all combine-path
@@ -293,7 +300,8 @@ void bind_moe_compute(nb::module_& mod) {
         nb::arg("w2_gguf_dtype") = nb::none(),
         nb::arg("w0_w1_gguf_dtype") = nb::none(),
         nb::arg("situ_beta") = nb::none(),
-        nb::arg("situ_linear_beta") = nb::none());
+        nb::arg("situ_linear_beta") = nb::none(),
+        nb::arg("expert_scales") = nb::none());
 }
 
 void bind_get_moe_combine_cores(nb::module_& mod) {

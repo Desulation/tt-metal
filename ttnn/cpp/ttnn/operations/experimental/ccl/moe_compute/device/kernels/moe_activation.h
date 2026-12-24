@@ -26,6 +26,26 @@
 #endif
 #endif
 
+#if MOE_EXPERT_SCALES && defined(TRISC_PACK)
+namespace ckernel::sfpu {
+// calculate_situ_glu with FP32 DEST, a factor on both of its inputs and one on its result (FP32 bits).
+template <int ITERATIONS, class Config>
+inline void calculate_situ_glu_scaled(
+    const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx, const uint in_bits, const uint out_bits) {
+    constexpr uint dst_tile_size = 32;  // rows per tile in SFPU addressing
+    for (int d = 0; d < ITERATIONS; d++) {
+        const sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size] * Converter::as_float(in_bits);
+        const sfpi::vFloat situ_a =
+            _sfpu_softcap_(gate, Config::beta_gate, 1.0f / Config::beta_gate) * _situ_glu_sigmoid_<true>(gate);
+        const sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size] * Converter::as_float(in_bits);
+        const sfpi::vFloat result = situ_a * _sfpu_softcap_(up, Config::beta_up, 1.0f / Config::beta_up);
+        sfpi::dst_reg[out_tile_idx * dst_tile_size] = result * Converter::as_float(out_bits);
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
 namespace moe_activation {
 
 // Note GELU gets init'd at each iteration in its PackActivation specialization
@@ -162,6 +182,36 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::S
                 ::ckernel::VectorMode::RC)));
         }
     }
+#if MOE_EXPERT_SCALES
+    // expert_scales: the factor of gate and up before the activation, that of the result after it
+    static inline void compute_scaled([[maybe_unused]] uint32_t in_bits, [[maybe_unused]] uint32_t out_bits) {
+        static_assert(DST_ACCUM_MODE, "expert_scales needs FP32 DEST");
+        PACK((SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_situ_glu_scaled,
+            (8 /*ITERATIONS*/, MoeSituConfig),
+            0 /*DST_IN0*/,
+            1 /*DST_IN1*/,
+            0 /*DST_OUT*/,
+            ::ckernel::VectorMode::RC,
+            in_bits,
+            out_bits)));
+        if constexpr (kPairs == 2) {
+            PACK((SFPU_BINARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_situ_glu_scaled,
+                (8 /*ITERATIONS*/, MoeSituConfig),
+                2 /*DST_IN0*/,
+                3 /*DST_IN1*/,
+                2 /*DST_OUT*/,
+                ::ckernel::VectorMode::RC,
+                in_bits,
+                out_bits)));
+        }
+    }
+#endif
 };
 #endif
 
