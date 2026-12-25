@@ -73,6 +73,9 @@ void bind_moe_compute(nb::module_& mod) {
         - ``matmul_w0_w1_tensor``: Interleaved W0 and W1 (gate + up projection weights).
         - ``matmul_w2_tensor``: W2 (down projection weights).
 
+        Both are BFLOAT4_B, or both BFLOAT8_B. Only the expert rows path reads BFLOAT8_B: a call that path cannot
+        take fails. BFLOAT8_B wants ``math_fidelity`` ``HiFi2``: ``LoFi`` drops bits of the weights.
+
         The exact byte layout expected by the kernels depends on ``hidden_size`` and
         ``intermediate_size``. Callers must match the layout the device op expects or
         use the reference packer from ``ttnn.experimental.moe_compute_utils`` (see below).
@@ -142,7 +145,7 @@ void bind_moe_compute(nb::module_& mod) {
           interleaved in DRAM: ``in`` and ``out`` of expert 0, then of expert 1, ... The output is
           ``out * down(act(in * gate(x), in * up(x)))``. For weights stored without their factors, which a 4-bit
           rounding of the product would lose. The expert rows path on one device only, with ``SITU``,
-          ``fp32_dest_acc_en`` and BFLOAT4_B weights without biases: any other call fails. Whether it is given is
+          ``fp32_dest_acc_en`` and weights as tiles without biases: any other call fails. Whether it is given is
           part of the program cache key, its values are not.
 
         - ``compute_only`` (default ``False``): When ``True``, run only the expert

@@ -39,6 +39,8 @@ struct MoEExpertRowsShape {
     uint32_t mapping_page_bytes = 0;  // aligned page of the expert mapping tensor (one device's row)
     bool has_bias = false;
     bool has_scales = false;  // MoEComputeInputs::expert_scales
+    // tiles of W0/W1 and W2 (not GGUF records): BFLOAT4_B or BFLOAT8_B, both the same
+    tt::DataFormat weight_format = tt::DataFormat::Bfp4_b;
 
     uint32_t hidden_tiles() const { return hidden_size / tt::constants::TILE_WIDTH; }
     uint32_t intermediate_tiles() const { return intermediate_size / tt::constants::TILE_WIDTH; }
@@ -64,7 +66,7 @@ struct MoEExpertRowsParams {
     auto attributes() const {
         using ttsl::reflection::Attribute;
         std::vector<std::tuple<std::string, Attribute>> attrs;
-        attrs.reserve(23);
+        attrs.reserve(24);
         attrs.emplace_back("hidden_size", shape.hidden_size);
         attrs.emplace_back("intermediate_size", shape.intermediate_size);
         attrs.emplace_back("local_experts", shape.local_experts);
@@ -76,6 +78,7 @@ struct MoEExpertRowsParams {
         attrs.emplace_back("mapping_page_bytes", shape.mapping_page_bytes);
         attrs.emplace_back("has_bias", shape.has_bias);
         attrs.emplace_back("has_scales", shape.has_scales);
+        attrs.emplace_back("weight_format", static_cast<uint32_t>(shape.weight_format));
         attrs.emplace_back("layer_id", layer_id);
         attrs.emplace_back("cluster_axis", cluster_axis);
         attrs.emplace_back("cb_budget", cb_budget);

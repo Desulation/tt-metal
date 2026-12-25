@@ -91,8 +91,9 @@ def _build_quantized_weight_tensors_cpu_prepare(
     w2_shard_map,
     w0_w1_mem_config,
     w2_mem_config,
+    weight_dtype=ttnn.bfloat4_b,
 ):
-    """Upload prepared weights as ``bfloat4_b`` HEIGHT_SHARDED device tensors.
+    """Upload prepared weights as ``bfloat4_b`` (or ``weight_dtype``) HEIGHT_SHARDED device tensors.
 
     With bias, direct ``from_torch(..., bfloat4_b)`` segfaults in ``pack_as_bfp4_tiles`` for
     large DeepSeek-shaped tensors; upload bf16 then ``typecast`` on device instead. Full 6U
@@ -108,14 +109,14 @@ def _build_quantized_weight_tensors_cpu_prepare(
             memory_config=mem_config,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
-        tt_b4 = ttnn.typecast(tt_bf16, dtype=ttnn.bfloat4_b)
+        tt_b4 = ttnn.typecast(tt_bf16, dtype=weight_dtype)
         ttnn.deallocate(tt_bf16)
         return tt_b4
 
     def _upload_bfloat4_direct(torch_tensor, mem_config):
         return ttnn.from_torch(
             torch_tensor,
-            dtype=ttnn.bfloat4_b,
+            dtype=weight_dtype,
             device=mesh_device,
             layout=ttnn.TILE_LAYOUT,
             memory_config=mem_config,
@@ -283,6 +284,8 @@ def _run_moe_compute_single_card_test(
     w2_gguf_dtype=None,
     w0_w1_gguf_dtype=None,
     expert_scales=None,
+    weight_dtype=ttnn.bfloat4_b,
+    max_relative_l2=None,
 ):
     """
     Single-card MoE compute test body. The op is called with cluster_axis=op_cluster_axis:
@@ -295,6 +298,9 @@ def _run_moe_compute_single_card_test(
     replicated token set and its own expert shard (global expert e lives on device
     e // experts_per_device), and the outputs are the per-device partials the caller sums.
     That path needs the conftest ``expect_error`` fixture for its sharded-input rejection check.
+
+    max_relative_l2: the most the combine output may differ from the golden, beside the correlation; by default 0.03
+    for a weight_initializer's weights, and not checked for random ones.
 
     ccl_knobs=True passes the Galaxy-style CCL arguments (topology, num_links, a mux core range
     and a cross-device GlobalSemaphore) with the explicit axis; on an axis of extent 1 they are
@@ -580,6 +586,7 @@ def _run_moe_compute_single_card_test(
         w2_shard_map,
         w0_w1_mem_config,
         w2_mem_config,
+        weight_dtype,
     )
 
     # GGUF records with a bias: its values as host float32 tensors, with the records in each slice
@@ -689,8 +696,11 @@ def _run_moe_compute_single_card_test(
             for device_tensor in ttnn.get_device_tensors(tensor)
         ]
 
+    if max_relative_l2 is None and weight_initializer is not None:
+        max_relative_l2 = 0.03
+
     def check_structured_combine(tt_combine_output):
-        # Exact BFP4 weights leave no quantization error: check the gain as well as the correlation.
+        # Weights without (or with little) quantization error: check the gain as well as the correlation.
         actual = ttnn.to_torch(ttnn.get_device_tensors(tt_combine_output)[0]).float()
         expected = combine_goldens[0][layer_id].float()
         assert tuple(actual.shape) == tuple(
@@ -699,7 +709,7 @@ def _run_moe_compute_single_card_test(
         assert bool(torch.isfinite(actual).all()), f"{int((~torch.isfinite(actual)).sum())} non-finite output values"
         relative_l2 = torch.linalg.vector_norm(actual - expected) / torch.linalg.vector_norm(expected).clamp_min(1e-8)
         logger.debug(f"Structured weights combine relative L2: {float(relative_l2):.8f}")
-        assert relative_l2 < 0.03, f"relative L2 {float(relative_l2):.6f} >= 0.03"
+        assert relative_l2 < max_relative_l2, f"relative L2 {float(relative_l2):.6f} >= {max_relative_l2}"
 
     def deallocate_l1_moe_compute_outputs(output_tensors):
         # Slots 3 and 4 share a backing buffer; deallocating slot 4 releases the shared L1 output.
@@ -918,7 +928,7 @@ def _run_moe_compute_single_card_test(
     assert matmul_all_passed, "Matmul output tensor verification failed!"
     if not compute_only:
         assert combine_all_passed, "Combine output tensor verification failed!"
-        if weight_initializer is not None:
+        if max_relative_l2 is not None:
             check_structured_combine(combine_output_tensor)
 
         # Read before the deallocations below: to_memory_config returns slot 5 itself when it is
@@ -947,7 +957,7 @@ def _run_moe_compute_single_card_test(
         cache_hit_combine_all_passed = validate_combine_output(cache_hit_combine_output_tensor, base_pcc_threshold)
         logger.info(f"Combine Output Tensor Cache Hit: {'PASSED' if cache_hit_combine_all_passed else 'FAILED'}")
         assert cache_hit_combine_all_passed, "Combine output tensor cache-hit verification failed!"
-        if weight_initializer is not None:
+        if max_relative_l2 is not None:
             check_structured_combine(cache_hit_combine_output_tensor)
 
         deallocate_l1_moe_compute_outputs(cache_hit_outputs)
@@ -2404,8 +2414,8 @@ def _skip_row_tiles_on_wormhole(mesh_device):
         pytest.skip("Wormhole runs one row tile per job: the kernels of several exceed its kernel config buffer")
 
 
-def _bfp4_round(tensor):
-    return ttnn.to_torch(ttnn.from_torch(tensor.float(), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)).float()
+def _bfp_round(tensor, dtype=ttnn.bfloat4_b):
+    return ttnn.to_torch(ttnn.from_torch(tensor.float(), dtype=dtype, layout=ttnn.TILE_LAYOUT)).float()
 
 
 def _mismatch(a, b):
@@ -2470,6 +2480,7 @@ class _Case:
         situ=None,
         weights=None,
         expert_scales=None,
+        weight_dtype=ttnn.bfloat4_b,
     ):
         """situ: the betas of a SITU case. weights: a function of the random (w0, w1, w2) that gives the case's.
         expert_scales: [E, 2] factors, passed to the op and multiplied into the golden's weights."""
@@ -2532,19 +2543,23 @@ class _Case:
             b1 = (torch.randn(layers, local_experts, intermediate_size) * 0.12).to(torch.bfloat16)
             b2 = (torch.randn(layers, local_experts, hidden_size) * 0.12).to(torch.bfloat16)
 
-        # FP32 golden on the BFP4-rounded weights (bias tiles are BFP4 too)
-        def bfp4_rounded_weights(weights):
+        # FP32 golden on the weights rounded as the device holds them (bias tiles too)
+        def rounded_weights(weights):
             return torch.stack(
                 [
-                    torch.stack([_bfp4_round(weights[layer, expert]) for expert in range(local_experts)])
+                    torch.stack([_bfp_round(weights[layer, expert], weight_dtype) for expert in range(local_experts)])
                     for layer in range(layers)
                 ]
             )
 
-        def bfp4_rounded_bias(bias):
-            return None if bias is None else torch.stack([_bfp4_round(bias[layer].float()) for layer in range(layers)])
+        def rounded_bias(bias):
+            return (
+                None
+                if bias is None
+                else torch.stack([_bfp_round(bias[layer].float(), weight_dtype) for layer in range(layers)])
+            )
 
-        rounded_w0, rounded_w1, rounded_w2 = (bfp4_rounded_weights(w) for w in (w0, w1, w2))
+        rounded_w0, rounded_w1, rounded_w2 = (rounded_weights(w) for w in (w0, w1, w2))
         if expert_scales is not None:
             rounded_w0, rounded_w1, rounded_w2 = _scaled_weights(expert_scales, rounded_w0, rounded_w1, rounded_w2)
         self.golden = (
@@ -2560,9 +2575,9 @@ class _Case:
                 1,
                 tokens,
                 hidden_size,
-                torch_b0=bfp4_rounded_bias(b0),
-                torch_b1=bfp4_rounded_bias(b1),
-                torch_b2=bfp4_rounded_bias(b2),
+                torch_b0=rounded_bias(b0),
+                torch_b1=rounded_bias(b1),
+                torch_b2=rounded_bias(b2),
                 activation_type=act,
                 activation_limit=limit,
                 **self.situ,
@@ -2593,18 +2608,18 @@ class _Case:
                 w2, layers, local_experts, intermediate_size, hidden_size, w2_shard_map, w0_w1_shard_map
             )
 
-        # host BFP4 rounding, the same the golden's weights get
-        def upload_bfp4(torch_tensor, memory_config):
+        # host rounding, the same the golden's weights get
+        def upload_weights(torch_tensor, memory_config):
             return ttnn.from_torch(
                 torch_tensor,
-                dtype=ttnn.bfloat4_b,
+                dtype=weight_dtype,
                 device=mesh_device,
                 layout=ttnn.TILE_LAYOUT,
                 memory_config=memory_config,
             )
 
-        self.tt_w0_w1 = upload_bfp4(torch_w0_w1_reordered, w0_w1_mem_config)
-        self.tt_w2 = upload_bfp4(torch_w2_reordered, w2_mem_config)
+        self.tt_w0_w1 = upload_weights(torch_w0_w1_reordered, w0_w1_mem_config)
+        self.tt_w2 = upload_weights(torch_w2_reordered, w2_mem_config)
         self.tt_sparse_buffer = ttnn.from_torch(
             sparse,
             device=mesh_device,
@@ -3449,5 +3464,108 @@ def test_moe_compute_scales_refusals(mesh_device, mesh_shape, expect_error, bad,
     before = mesh_device.num_program_cache_entries()
     with expect_error(RuntimeError, "expert_scales"):
         _call_moe_compute_for_rejection(mesh_device, expert_scales=table, **call)
+    after = mesh_device.num_program_cache_entries()
+    assert after == before, f"a rejected call changed the program cache: {before} -> {after} entries"
+
+
+# ---- expert rows path over BFLOAT8_B weights ----
+
+
+def _run_situ_bfloat8(mesh_device, mesh_shape, tokens, experts, top_k, **kwargs):
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=experts,
+        tokens_per_device=tokens,
+        selected_experts_k=top_k,
+        N=1152,
+        hidden_size=2304,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(2304),
+        dtype=ttnn.bfloat16,
+        activation_type=MoEActivationFunction.SITU,
+        **_SITU_BETAS,
+        compute_only=False,
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        fp32_dest_acc_en=True,
+        weight_dtype=ttnn.bfloat8_b,
+        max_relative_l2=0.02,  # rounded to BFLOAT4_B, dense weights miss it (about 0.13)
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+@pytest.mark.parametrize("structured", [True, False], ids=["exact", "dense"])
+@pytest.mark.parametrize(
+    "tokens, experts, top_k, row_tiles",
+    [(1, 16, 8, None), (64, 2, 2, 2), (512, 16, 8, None)],
+    ids=["t1", "t64_e2", "t512"],
+)
+def test_moe_compute_bfloat8_weights(
+    mesh_device, mesh_shape, structured, tokens, experts, top_k, row_tiles, monkeypatch
+):
+    """W0/W1 and W2 as BFLOAT8_B tiles: within 2 % of the unrounded weights' output."""
+    _skip_unless_blackhole(mesh_device)
+    monkeypatch.setenv(_KERNEL_ENV, "expert_rows")
+    if row_tiles is not None:
+        monkeypatch.setenv(_ROW_TILES_ENV, str(row_tiles))
+    _run_situ_bfloat8(
+        mesh_device,
+        mesh_shape,
+        tokens,
+        experts,
+        top_k,
+        weight_initializer=_clamp_boundary_weights if structured else None,
+    )
+
+
+@pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_bfloat8_scales(mesh_device, mesh_shape):
+    """BFLOAT8_B weights with a pair of factors for each expert."""
+    _skip_unless_blackhole(mesh_device)
+    scales = 3.8e-5 + (2.8e-4 - 3.8e-5) * torch.rand(16, 2, generator=torch.Generator().manual_seed(7))
+    _run_situ_bfloat8(
+        mesh_device, mesh_shape, 1, 16, 8, weight_initializer=_structured_weights_for(scales), expert_scales=scales
+    )
+
+
+@pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_bfloat8_program_cache(mesh_device, mesh_shape):
+    """The weights' format is part of both programs' keys (the rows', and the placement's by its tensors): two more for
+    BFLOAT8_B beside BFLOAT4_B, none for the BFLOAT4_B call after it."""
+    _skip_unless_blackhole(mesh_device)
+    precision = _PRECISION_MODES["lofi_fp32"]
+    with _kernel("expert_rows"), _env(_ROW_TILES_ENV, 1):
+        four = _situ_case(mesh_device, 16, 1, 8)
+        eight = _situ_case(mesh_device, 16, 1, 8, weight_dtype=ttnn.bfloat8_b)
+        want = four.combined(**precision)
+        got_eight, added = _programs_added(mesh_device, lambda: eight.combined(**precision))
+        assert added == 2, f"BFLOAT8_B weights added {added} programs, expected 2"
+        got_four, added = _programs_added(mesh_device, lambda: four.combined(**precision))
+        assert added == 0, f"BFLOAT4_B weights after them added {added} programs, expected 0"
+    rel = [case.combine_rel_l2(got) for case, got in ((four, want), (eight, got_eight))]
+    assert max(rel) <= 0.05, f"rel L2 against each golden {rel}"
+    assert not torch.equal(got_eight, want), "the two formats must give different rows"
+    assert torch.equal(got_four, want), _mismatch(got_four, want)
+
+
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+@pytest.mark.parametrize("bad", ["ring", "mixed", "unfit"])
+def test_moe_compute_bfloat8_refusals(mesh_device, mesh_shape, expect_error, bad, monkeypatch):
+    """The ring reads its weights as BFLOAT4_B tiles: a call with BFLOAT8_B weights that the expert rows path cannot
+    take is refused, never run on the ring. unfit: the placeholder weights are not HEIGHT_SHARDED."""
+    _skip_unless_blackhole(mesh_device)
+    if bad == "ring":
+        monkeypatch.setenv(_KERNEL_ENV, "ring")
+    *inputs, w0_w1, w2 = _minimal_rejection_inputs(mesh_device)
+    w0_w1 = ttnn.typecast(w0_w1, dtype=ttnn.bfloat8_b)
+    if bad != "mixed":
+        w2 = ttnn.typecast(w2, dtype=ttnn.bfloat8_b)
+    before = mesh_device.num_program_cache_entries()
+    with expect_error(RuntimeError, "BFLOAT8_B"):
+        _call_moe_compute_for_rejection(mesh_device, inputs=(*inputs, w0_w1, w2))
     after = mesh_device.num_program_cache_entries()
     assert after == before, f"a rejected call changed the program cache: {before} -> {after} entries"

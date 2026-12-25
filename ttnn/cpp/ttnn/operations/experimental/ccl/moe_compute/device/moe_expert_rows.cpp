@@ -67,9 +67,14 @@ constexpr uint32_t kReaderLayerWeightArgs = 5;
 constexpr uint32_t kReaderArgs = 21, kReaderCoreIndexArg = 12;  // with expert_scales one more, their address
 constexpr uint32_t kWriterArgs = 9, kWriterGroupArg = 7;
 // The bank address of `layer` of prepared weights whose (layer, expert) holds tiles_per_expert tiles per bank.
-uint32_t layer_address(const ttnn::Tensor& weights, uint32_t layer, uint32_t local_experts, uint32_t tiles_per_expert) {
+uint32_t layer_address(
+    const ttnn::Tensor& weights,
+    uint32_t layer,
+    uint32_t local_experts,
+    uint32_t tiles_per_expert,
+    tt::DataFormat format) {
     const uint64_t address = uint64_t{weights.buffer()->address()} +
-                             uint64_t{layer} * local_experts * tiles_per_expert * tt::tile_size(tt::DataFormat::Bfp4_b);
+                             uint64_t{layer} * local_experts * tiles_per_expert * tt::tile_size(format);
     TT_FATAL(
         address <= std::numeric_limits<uint32_t>::max(),
         "moe_compute expert rows: layer {} of the weights at {} B in a bank is past 32 bits",
@@ -120,11 +125,13 @@ std::array<uint32_t, 2> layer_weight_args(
     const uint32_t num_shards = shard_banks_of(tensor_args.w0_w1_tensor).size();
     const auto gguf = gguf_w2_layout_of(args, num_shards);
     const auto gguf_w0_w1 = gguf_w0_w1_layout_of(args, num_shards);
+    const auto format = args.shape.weight_format;
     return {
-        gguf_w0_w1 ? gguf_layer_address(tensor_args.w0_w1_tensor, args.layer_id, local_experts, gguf_w0_w1->slice_bytes)
-                   : layer_address(tensor_args.w0_w1_tensor, args.layer_id, local_experts, layout.w0_w1_piece_tiles),
+        gguf_w0_w1
+            ? gguf_layer_address(tensor_args.w0_w1_tensor, args.layer_id, local_experts, gguf_w0_w1->slice_bytes)
+            : layer_address(tensor_args.w0_w1_tensor, args.layer_id, local_experts, layout.w0_w1_piece_tiles, format),
         gguf ? gguf_layer_address(tensor_args.w2_tensor, args.layer_id, local_experts, gguf->slice_bytes)
-             : layer_address(tensor_args.w2_tensor, args.layer_id, local_experts, layout.w2_slice_tiles)};
+             : layer_address(tensor_args.w2_tensor, args.layer_id, local_experts, layout.w2_slice_tiles, format)};
 }
 
 // The tiles of one shard per (layer, expert) of prepared weights: their last three dims.
@@ -172,8 +179,9 @@ void MoEExpertRowsDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(!refusal.has_value(), "moe_compute expert rows: {}", refusal.value_or(""));
     const auto& w0_w1 = tensor_args.w0_w1_tensor;
     const auto& w2 = tensor_args.w2_tensor;
-    const DataType w2_dtype = args.w2_gguf_dtype.has_value() ? DataType::UINT32 : DataType::BFLOAT4_B;
-    const DataType w0_w1_dtype = args.w0_w1_gguf_dtype.has_value() ? DataType::UINT32 : DataType::BFLOAT4_B;
+    const DataType tiles = shape.weight_format == tt::DataFormat::Bfp8_b ? DataType::BFLOAT8_B : DataType::BFLOAT4_B;
+    const DataType w2_dtype = args.w2_gguf_dtype.has_value() ? DataType::UINT32 : tiles;
+    const DataType w0_w1_dtype = args.w0_w1_gguf_dtype.has_value() ? DataType::UINT32 : tiles;
     TT_FATAL(
         w0_w1.dtype() == w0_w1_dtype && w2.dtype() == w2_dtype,
         "moe_compute expert rows: W0/W1 must be {} and W2 {}, got {} and {}",
@@ -310,7 +318,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     const ttnn::Tensor& rows_tensor = tensor_return_value[0];
     const ttnn::Tensor& table_tensor = tensor_return_value[1];
 
-    const uint32_t weight_tile_bytes = tt::tile_size(tt::DataFormat::Bfp4_b);
+    const uint32_t weight_tile_bytes = tt::tile_size(shape.weight_format);
     const PreparedLayout layout = prepared_layout(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
     const auto shards = shard_layouts(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
     const auto gguf = gguf_w2_layout_of(args, num_shards);
@@ -427,7 +435,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     };
     const CbSizes& cbs = plan.cbs;
     create_cb(desc, all_set, cb_x, cbs.x_chunks, tt::DataFormat::Float16_b, kTileBytesBf16);
-    create_cb(desc, all_set, cb_w, cbs.weights, tt::DataFormat::Bfp4_b, weight_tile_bytes);
+    create_cb(desc, all_set, cb_w, cbs.weights, shape.weight_format, weight_tile_bytes);
     create_cb(desc, all_set, cb_activated, cbs.activated, tt::DataFormat::Float16_b, kTileBytesBf16);
     create_cb(desc, all_set, cb_intermediate, cbs.intermediate, tt::DataFormat::Float16_b, kTileBytesBf16);
     create_cb(desc, all_set, cb_rows, cbs.rows, tt::DataFormat::Float16_b, kTileBytesBf16);

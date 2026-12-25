@@ -118,7 +118,7 @@ JobCost job_cost(const MoEExpertRowsShape& shape, const ExpertRowsPlan& plan, ui
         }
     }
     const double busiest_bank = *std::max_element(bank_tiles.begin(), bank_tiles.end());
-    per_job.stream_s = busiest_bank * num_shards * tt::tile_size(tt::DataFormat::Bfp4_b) / dram_peak_bytes_per_s(arch);
+    per_job.stream_s = busiest_bank * num_shards * tt::tile_size(shape.weight_format) / dram_peak_bytes_per_s(arch);
     return per_job;
 }
 
@@ -193,7 +193,8 @@ std::optional<uint32_t> forced_row_tiles(uint32_t max_row_tiles) {
 std::optional<MoEExpertRowsParams> ring_with_reason(ForcedKernel forced, const std::string& why) {
     TT_FATAL(
         forced != ForcedKernel::ExpertRows,
-        "moe_compute: TT_METAL_MOE_COMPUTE_KERNEL=expert_rows, but the expert rows path cannot run: {}",
+        "moe_compute: a call with TT_METAL_MOE_COMPUTE_KERNEL=expert_rows, GGUF records, expert_scales or BFLOAT8_B "
+        "weights needs the expert rows path, which cannot run: {}",
         why);
     log_debug(tt::LogOp, "moe_compute: ring kernel ({})", why);
     return std::nullopt;
@@ -225,12 +226,13 @@ std::optional<std::string> input_layout_refusal(const MoEComputeParams& args, co
         {"W0/W1", &tensor_args.matmul_w0_w1_tensor},
         {"W2", &tensor_args.matmul_w2_tensor},
     }};
+    const bool bfloat8 = tensor_args.matmul_w0_w1_tensor.dtype() == DataType::BFLOAT8_B;
     for (const auto& [name, tensor] : weights) {
         // GGUF records: UINT32 words of the prepared records (prepare_w2_gguf_tensor_for_moe_compute,
         // prepare_w0_w1_gguf_tensor_for_moe_compute)
         const bool gguf = (tensor == &tensor_args.matmul_w2_tensor && args.w2_gguf_dtype.has_value()) ||
                           (tensor == &tensor_args.matmul_w0_w1_tensor && args.w0_w1_gguf_dtype.has_value());
-        const DataType expected = gguf ? DataType::UINT32 : DataType::BFLOAT4_B;
+        const DataType expected = gguf ? DataType::UINT32 : (bfloat8 ? DataType::BFLOAT8_B : DataType::BFLOAT4_B);
         if (tensor->dtype() != expected) {
             return fmt::format("the {} weights are {}, expected {}", name, tensor->dtype(), expected);
         }
@@ -259,6 +261,9 @@ MoEExpertRowsShape expert_rows_shape(
     shape.mapping_page_bytes = aligned_page(tensor_args.tilize_expert_mapping_tensor);
     shape.has_bias = args.has_bias;
     shape.has_scales = tensor_args.expert_scales.has_value();
+    if (tensor_args.matmul_w0_w1_tensor.dtype() == DataType::BFLOAT8_B) {
+        shape.weight_format = tt::DataFormat::Bfp8_b;
+    }
     return shape;
 }
 
@@ -388,7 +393,7 @@ std::optional<std::string> expert_scales_refusal(
         return "expert_scales takes no expert biases";
     }
     if (gguf_weights) {
-        return "expert_scales takes BFLOAT4_B weights, not GGUF records";
+        return "expert_scales takes BFLOAT4_B or BFLOAT8_B weights, not GGUF records";
     }
     if (expert_scales.device()->num_devices() != 1) {
         return fmt::format("expert_scales runs on one device, not {}", expert_scales.device()->num_devices());
@@ -461,6 +466,20 @@ std::optional<MoEExpertRowsParams> choose_path(
             args.has_bias,
             gguf);
         TT_FATAL(!refusal.has_value(), "moe_compute: {}", refusal.value_or(""));
+        forced = ForcedKernel::ExpertRows;
+    }
+    // BFLOAT8_B tiles: the ring would read them as BFLOAT4_B
+    const DataType w0_w1_dtype = tensor_args.matmul_w0_w1_tensor.dtype();
+    const DataType w2_dtype = tensor_args.matmul_w2_tensor.dtype();
+    if (w0_w1_dtype == DataType::BFLOAT8_B || w2_dtype == DataType::BFLOAT8_B) {
+        TT_FATAL(
+            forced != ForcedKernel::Ring,
+            "moe_compute: TT_METAL_MOE_COMPUTE_KERNEL=ring cannot read BFLOAT8_B weights");
+        TT_FATAL(
+            w0_w1_dtype == w2_dtype,
+            "moe_compute: W0/W1 are {} and W2 {}, expected both BFLOAT8_B or neither",
+            w0_w1_dtype,
+            w2_dtype);
         forced = ForcedKernel::ExpertRows;
     }
     if (forced == ForcedKernel::Ring) {
